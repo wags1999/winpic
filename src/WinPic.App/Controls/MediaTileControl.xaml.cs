@@ -28,7 +28,7 @@ public sealed partial class MediaTileControl : UserControl
 
     public int MediaId => _slot.MediaId;
 
-    public event Action<int>? TileSelected;
+    public event Action<int, bool, bool>? TileSelected;
     public event Action<int>? TileActivated;
 
     public MediaTileControl()
@@ -189,7 +189,11 @@ public sealed partial class MediaTileControl : UserControl
 
     private void OnTapped(object sender, TappedRoutedEventArgs e)
     {
-        TileSelected?.Invoke(_slot.MediaId);
+        var ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
+            .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift)
+            .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        TileSelected?.Invoke(_slot.MediaId, ctrl, shift);
     }
 
     private void OnDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)

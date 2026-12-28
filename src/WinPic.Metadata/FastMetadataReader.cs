@@ -35,10 +35,31 @@ public sealed class FastMetadataReader : IMetadataReader
 
         if (mediaType == MediaType.Video)
         {
-            return await ReadVideoMetadataAsync(filePath, ct).ConfigureAwait(false);
+            var videoMeta = await ReadVideoMetadataAsync(filePath, ct).ConfigureAwait(false);
+            return MergeSidecarIfPresent(filePath, videoMeta);
         }
 
-        return ReadImageMetadata(filePath);
+        var imageMeta = ReadImageMetadata(filePath);
+        return MergeSidecarIfPresent(filePath, imageMeta);
+    }
+
+    private static ExtractedMetadata MergeSidecarIfPresent(string filePath, ExtractedMetadata baseMeta)
+    {
+        var sidecar = XmpSidecarCodec.TryReadSidecar(filePath);
+        if (sidecar is null) return baseMeta;
+
+        var mergedTags = new HashSet<string>(baseMeta.Tags, StringComparer.OrdinalIgnoreCase);
+        foreach (var t in sidecar.Tags) mergedTags.Add(t);
+
+        return baseMeta with
+        {
+            DateTakenUtcTicks = sidecar.DateTakenUtcTicks > 0 ? sidecar.DateTakenUtcTicks : baseMeta.DateTakenUtcTicks,
+            Rating = sidecar.Rating ?? baseMeta.Rating,
+            Caption = !string.IsNullOrWhiteSpace(sidecar.Caption) ? sidecar.Caption : baseMeta.Caption,
+            Latitude = sidecar.Latitude ?? baseMeta.Latitude,
+            Longitude = sidecar.Longitude ?? baseMeta.Longitude,
+            Tags = mergedTags.Count > 0 ? [.. mergedTags] : []
+        };
     }
 
     private async Task<ExtractedMetadata> ReadVideoMetadataAsync(string filePath, CancellationToken ct)

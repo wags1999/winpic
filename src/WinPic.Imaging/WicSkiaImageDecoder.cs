@@ -82,6 +82,76 @@ public sealed class WicSkiaImageDecoder : IImageDecoder
         }
     }
 
+    public byte[]? NormalizeEncodedThumbnailOrientation(byte[] rawEncodedBytes, int maxEdgePx = 220)
+    {
+        if (rawEncodedBytes.Length == 0) return null;
+
+        try
+        {
+            using var ms = new MemoryStream(rawEncodedBytes, writable: false);
+            using var codec = SKCodec.Create(ms);
+            if (codec is null) return rawEncodedBytes;
+
+            var origin = codec.EncodedOrigin;
+            var info = codec.Info;
+            var needsResize = maxEdgePx > 0 && Math.Max(info.Width, info.Height) > maxEdgePx + 16;
+
+            // Fast pass-through if already upright and small enough
+            if ((origin == SKEncodedOrigin.TopLeft || origin == SKEncodedOrigin.Default) && !needsResize)
+            {
+                return rawEncodedBytes;
+            }
+
+            var decodeInfo = new SKImageInfo(info.Width, info.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using var decoded = new SKBitmap(decodeInfo);
+            if (codec.GetPixels(decodeInfo, decoded.GetPixels()) is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
+            {
+                return rawEncodedBytes;
+            }
+
+            SKBitmap oriented = (origin != SKEncodedOrigin.TopLeft && origin != SKEncodedOrigin.Default)
+                ? ApplyExifOrientation(decoded, origin)
+                : decoded.Copy();
+
+            try
+            {
+                SKBitmap finalBmp = oriented;
+                if (needsResize)
+                {
+                    var scale = (float)maxEdgePx / Math.Max(oriented.Width, oriented.Height);
+                    var targetW = Math.Max(1, (int)Math.Round(oriented.Width * scale));
+                    var targetH = Math.Max(1, (int)Math.Round(oriented.Height * scale));
+                    var resized = oriented.Resize(new SKImageInfo(targetW, targetH, SKColorType.Bgra8888, SKAlphaType.Premul), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+                    if (resized is not null)
+                    {
+                        oriented.Dispose();
+                        finalBmp = resized;
+                    }
+                }
+
+                try
+                {
+                    using var img = SKImage.FromBitmap(finalBmp);
+                    using var data = img.Encode(SKEncodedImageFormat.Jpeg, 82);
+                    return data?.ToArray() ?? rawEncodedBytes;
+                }
+                finally
+                {
+                    finalBmp.Dispose();
+                }
+            }
+            catch
+            {
+                oriented.Dispose();
+                return rawEncodedBytes;
+            }
+        }
+        catch
+        {
+            return rawEncodedBytes;
+        }
+    }
+
     public async Task<DecodedImageBuffer?> DecodeBgraAsync(string filePath, MediaType mediaType, int maxEdgePx, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

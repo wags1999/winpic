@@ -102,10 +102,14 @@ public sealed class MediaQuery
     public bool IncludeSubfolders { get; init; } = true;
     public MediaType? MediaTypeFilter { get; init; }
     public byte? MinRating { get; init; }
+    public bool OnlyUnrated { get; init; }
     public MediaFlag? FlagFilter { get; init; }
     public long? DateFromUtcTicks { get; init; }
     public long? DateToUtcTicks { get; init; }
     public string? TagFilter { get; init; }
+    public IReadOnlyList<string>? RequiredTags { get; init; }
+    public TagFilterLogic TagLogic { get; init; } = TagFilterLogic.And;
+    public IReadOnlyList<string>? ExcludedTags { get; init; }
     public MediaSortField SortField { get; init; } = MediaSortField.DateTaken;
     public SortDirection SortDirection { get; init; } = SortDirection.Descending;
     public MediaGroupBy GroupBy { get; init; } = MediaGroupBy.Month;

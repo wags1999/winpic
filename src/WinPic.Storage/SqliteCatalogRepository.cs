@@ -101,7 +101,8 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
 
                 CREATE TABLE IF NOT EXISTS Tags (
                     TagId INTEGER PRIMARY KEY AUTOINCREMENT,
-                    Name TEXT NOT NULL UNIQUE COLLATE NOCASE
+                    Name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    ParentTagId INTEGER NULL REFERENCES Tags(TagId) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS MediaTags (
@@ -116,7 +117,9 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                 CREATE INDEX IF NOT EXISTS IX_Media_Rating_Flag ON MediaItems(Rating, Flag, DateTakenUtcTicks DESC);
                 CREATE INDEX IF NOT EXISTS IX_Media_Type_Date ON MediaItems(MediaType, DateTakenUtcTicks DESC);
                 CREATE INDEX IF NOT EXISTS IX_Media_PendingMeta ON MediaItems(MetadataExtracted) WHERE MetadataExtracted = 0;
+                CREATE INDEX IF NOT EXISTS IX_Media_DirtyMeta ON MediaItems(MetadataDirty) WHERE MetadataDirty = 1;
                 CREATE INDEX IF NOT EXISTS IX_Media_NtfsFileId ON MediaItems(NtfsFileId) WHERE NtfsFileId != 0;
+                CREATE INDEX IF NOT EXISTS IX_Media_FileSize_Name ON MediaItems(FileName, FileSize);
                 CREATE INDEX IF NOT EXISTS IX_MediaTags_Tag ON MediaTags(TagId, MediaId);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS MediaSearchFts USING fts5(
@@ -130,10 +133,43 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                 );
                 """;
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+            // Non-breaking Phase 2 migration for existing Phase 1 databases
+            await EnsureColumnExistsAsync(conn, "Tags", "ParentTagId", "INTEGER NULL", ct).ConfigureAwait(false);
         }
         finally
         {
             _writeLock.Release();
+        }
+    }
+
+    private static async Task EnsureColumnExistsAsync(
+        SqliteConnection conn,
+        string tableName,
+        string columnName,
+        string columnDef,
+        CancellationToken ct)
+    {
+        await using var check = conn.CreateCommand();
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        var exists = false;
+        await using (var r = await check.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                {
+                    exists = true;
+                    break;
+                }
+            }
+        }
+
+        if (!exists)
+        {
+            await using var alter = conn.CreateCommand();
+            alter.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDef};";
+            await alter.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
     }
 
@@ -754,7 +790,11 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
             cmd.Parameters.AddWithValue("@mediaType", (int)query.MediaTypeFilter.Value);
         }
 
-        if (query.MinRating.HasValue)
+        if (query.OnlyUnrated)
+        {
+            where.Add("m.Rating = 0");
+        }
+        else if (query.MinRating.HasValue)
         {
             where.Add("m.Rating >= @minRating");
             cmd.Parameters.AddWithValue("@minRating", query.MinRating.Value);
@@ -768,21 +808,74 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
 
         if (query.DateFromUtcTicks.HasValue)
         {
-            where.Add("m.DateTakenUtcTicks >= @dateFrom");
+            where.Add("COALESCE(NULLIF(m.DateTakenUtcTicks, 0), m.FileModifiedUtcTicks) >= @dateFrom");
             cmd.Parameters.AddWithValue("@dateFrom", query.DateFromUtcTicks.Value);
         }
 
         if (query.DateToUtcTicks.HasValue)
         {
-            where.Add("m.DateTakenUtcTicks <= @dateTo");
+            where.Add("COALESCE(NULLIF(m.DateTakenUtcTicks, 0), m.FileModifiedUtcTicks) <= @dateTo");
             cmd.Parameters.AddWithValue("@dateTo", query.DateToUtcTicks.Value);
         }
 
+        // Collect all required tags (legacy single TagFilter + Phase 2 multi-tag RequiredTags)
+        var requiredTags = new List<string>();
         if (!string.IsNullOrWhiteSpace(query.TagFilter))
         {
-            sb.AppendLine("JOIN MediaTags mt ON mt.MediaId = m.MediaId JOIN Tags t ON t.TagId = mt.TagId");
-            where.Add("t.Name = @tagName");
-            cmd.Parameters.AddWithValue("@tagName", query.TagFilter.Trim());
+            requiredTags.Add(NormalizeTagPath(query.TagFilter));
+        }
+        if (query.RequiredTags is { Count: > 0 })
+        {
+            foreach (var rt in query.RequiredTags)
+            {
+                var norm = NormalizeTagPath(rt);
+                if (norm.Length > 0 && !requiredTags.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                {
+                    requiredTags.Add(norm);
+                }
+            }
+        }
+
+        if (requiredTags.Count > 0)
+        {
+            if (query.TagLogic == TagFilterLogic.Or)
+            {
+                var orClauses = new List<string>(requiredTags.Count);
+                for (var i = 0; i < requiredTags.Count; i++)
+                {
+                    var pExact = $"@reqTag{i}";
+                    var pPrefix = $"@reqTagPre{i}";
+                    orClauses.Add($"(t.Name = {pExact} OR t.Name LIKE {pPrefix})");
+                    cmd.Parameters.AddWithValue(pExact, requiredTags[i]);
+                    cmd.Parameters.AddWithValue(pPrefix, requiredTags[i] + "/%");
+                }
+                where.Add($"EXISTS (SELECT 1 FROM MediaTags mt JOIN Tags t ON t.TagId = mt.TagId WHERE mt.MediaId = m.MediaId AND ({string.Join(" OR ", orClauses)}))");
+            }
+            else
+            {
+                for (var i = 0; i < requiredTags.Count; i++)
+                {
+                    var pExact = $"@reqTag{i}";
+                    var pPrefix = $"@reqTagPre{i}";
+                    where.Add($"EXISTS (SELECT 1 FROM MediaTags mt JOIN Tags t ON t.TagId = mt.TagId WHERE mt.MediaId = m.MediaId AND (t.Name = {pExact} OR t.Name LIKE {pPrefix}))");
+                    cmd.Parameters.AddWithValue(pExact, requiredTags[i]);
+                    cmd.Parameters.AddWithValue(pPrefix, requiredTags[i] + "/%");
+                }
+            }
+        }
+
+        if (query.ExcludedTags is { Count: > 0 })
+        {
+            for (var i = 0; i < query.ExcludedTags.Count; i++)
+            {
+                var norm = NormalizeTagPath(query.ExcludedTags[i]);
+                if (norm.Length == 0) continue;
+                var pExact = $"@excTag{i}";
+                var pPrefix = $"@excTagPre{i}";
+                where.Add($"NOT EXISTS (SELECT 1 FROM MediaTags mt JOIN Tags t ON t.TagId = mt.TagId WHERE mt.MediaId = m.MediaId AND (t.Name = {pExact} OR t.Name LIKE {pPrefix}))");
+                cmd.Parameters.AddWithValue(pExact, norm);
+                cmd.Parameters.AddWithValue(pPrefix, norm + "/%");
+            }
         }
 
         if (where.Count > 0)
@@ -1033,10 +1126,9 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
         }
     }
 
-    public async Task AddTagAsync(IReadOnlyList<int> mediaIds, string tagName, CancellationToken ct = default)
+    public async Task SetLocationAsync(IReadOnlyList<int> mediaIds, string locationName, double? latitude, double? longitude, CancellationToken ct = default)
     {
-        var trimmed = tagName.Trim();
-        if (mediaIds.Count == 0 || trimmed.Length == 0) return;
+        if (mediaIds.Count == 0) return;
 
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -1046,7 +1138,80 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
 
             foreach (var id in mediaIds.Distinct())
             {
-                await AttachTagInternalAsync(conn, tx, id, trimmed, ct).ConfigureAwait(false);
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    UPDATE MediaItems
+                    SET LocationName = @loc,
+                        Latitude = @lat,
+                        Longitude = @lon,
+                        MetadataDirty = 1
+                    WHERE MediaId = @id;
+                    """;
+                cmd.Parameters.AddWithValue("@loc", locationName.Trim());
+                cmd.Parameters.AddWithValue("@lat", latitude.HasValue ? (object)latitude.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("@lon", longitude.HasValue ? (object)longitude.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("@id", id);
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                await RefreshFtsRowInternalAsync(conn, tx, id, ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task AdjustDateTakenAsync(IReadOnlyList<int> mediaIds, TimeSpan? offset, DateTimeOffset? fixedDateUtc, CancellationToken ct = default)
+    {
+        if (mediaIds.Count == 0 || (offset is null && fixedDateUtc is null)) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            var idList = string.Join(',', mediaIds.Distinct());
+            await using var cmd = conn.CreateCommand();
+            if (fixedDateUtc.HasValue)
+            {
+                cmd.CommandText = $"UPDATE MediaItems SET DateTakenUtcTicks = @fixed, MetadataDirty = 1 WHERE MediaId IN ({idList});";
+                cmd.Parameters.AddWithValue("@fixed", fixedDateUtc.Value.UtcTicks);
+            }
+            else
+            {
+                cmd.CommandText = $"""
+                    UPDATE MediaItems
+                    SET DateTakenUtcTicks = COALESCE(NULLIF(DateTakenUtcTicks, 0), FileModifiedUtcTicks) + @delta,
+                        MetadataDirty = 1
+                    WHERE MediaId IN ({idList});
+                    """;
+                cmd.Parameters.AddWithValue("@delta", offset!.Value.Ticks);
+            }
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task AddTagAsync(IReadOnlyList<int> mediaIds, string tagName, CancellationToken ct = default)
+    {
+        var normalized = NormalizeTagPath(tagName);
+        if (mediaIds.Count == 0 || normalized.Length == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            foreach (var id in mediaIds.Distinct())
+            {
+                await AttachTagInternalAsync(conn, tx, id, normalized, ct).ConfigureAwait(false);
                 await using var dirty = conn.CreateCommand();
                 dirty.Transaction = tx;
                 dirty.CommandText = "UPDATE MediaItems SET MetadataDirty = 1 WHERE MediaId = @id;";
@@ -1066,8 +1231,8 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
 
     public async Task RemoveTagAsync(IReadOnlyList<int> mediaIds, string tagName, CancellationToken ct = default)
     {
-        var trimmed = tagName.Trim();
-        if (mediaIds.Count == 0 || trimmed.Length == 0) return;
+        var normalized = NormalizeTagPath(tagName);
+        if (mediaIds.Count == 0 || normalized.Length == 0) return;
 
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -1082,9 +1247,10 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                 del.CommandText = """
                     DELETE FROM MediaTags
                     WHERE MediaId = @id AND TagId = (SELECT TagId FROM Tags WHERE Name = @name);
+                    UPDATE MediaItems SET MetadataDirty = 1 WHERE MediaId = @id;
                     """;
                 del.Parameters.AddWithValue("@id", id);
-                del.Parameters.AddWithValue("@name", trimmed);
+                del.Parameters.AddWithValue("@name", normalized);
                 await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
                 await RefreshFtsRowInternalAsync(conn, tx, id, ct).ConfigureAwait(false);
@@ -1119,23 +1285,157 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
         return list;
     }
 
+    public async Task<IReadOnlyList<TagNode>> GetTagHierarchyAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT t.TagId, t.Name, t.ParentTagId,
+                   (SELECT COUNT(DISTINCT mt.MediaId)
+                    FROM MediaTags mt
+                    JOIN Tags child ON child.TagId = mt.TagId
+                    WHERE child.TagId = t.TagId OR child.Name LIKE t.Name || '/%') AS TotalCount
+            FROM Tags t
+            ORDER BY t.Name ASC;
+            """;
+
+        var nodes = new List<TagNode>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var count = r.GetInt32(3);
+            if (count <= 0) continue;
+
+            var fullPath = r.GetString(1);
+            var segments = fullPath.Split('/');
+            nodes.Add(new TagNode
+            {
+                TagId = r.GetInt32(0),
+                FullPath = fullPath,
+                Name = segments[^1],
+                ParentTagId = r.IsDBNull(2) ? null : r.GetInt32(2),
+                Depth = segments.Length - 1,
+                ItemCount = count
+            });
+        }
+        return nodes;
+    }
+
+    public async Task<IReadOnlyList<MediaItem>> GetDirtyMetadataItemsAsync(int limit, CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        var ids = new List<int>(limit);
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT MediaId FROM MediaItems WHERE MetadataDirty = 1 LIMIT @limit;";
+            cmd.Parameters.AddWithValue("@limit", limit);
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                ids.Add(r.GetInt32(0));
+            }
+        }
+
+        if (ids.Count == 0) return [];
+        var map = await GetMediaBatchByIdsAsync(ids, ct).ConfigureAwait(false);
+        return ids.Where(map.ContainsKey).Select(id => map[id]).ToList();
+    }
+
+    public async Task<int> GetDirtyMetadataCountAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM MediaItems WHERE MetadataDirty = 1;";
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+    }
+
+    public async Task MarkMetadataSyncedAsync(int mediaId, long? updatedFileModifiedUtcTicks, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            if (updatedFileModifiedUtcTicks.HasValue)
+            {
+                cmd.CommandText = "UPDATE MediaItems SET MetadataDirty = 0, FileModifiedUtcTicks = @mod WHERE MediaId = @id;";
+                cmd.Parameters.AddWithValue("@mod", updatedFileModifiedUtcTicks.Value);
+            }
+            else
+            {
+                cmd.CommandText = "UPDATE MediaItems SET MetadataDirty = 0 WHERE MediaId = @id;";
+            }
+            cmd.Parameters.AddWithValue("@id", mediaId);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<bool> HasMatchingFileAsync(string fileName, long fileSize, CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM MediaItems WHERE FileName = @name AND FileSize = @size LIMIT 1;";
+        cmd.Parameters.AddWithValue("@name", fileName);
+        cmd.Parameters.AddWithValue("@size", fileSize);
+        var obj = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return obj is not null;
+    }
+
     private static async Task AttachTagInternalAsync(
         SqliteConnection conn,
         SqliteTransaction tx,
         int mediaId,
-        string tagName,
+        string rawTagName,
         CancellationToken ct)
     {
-        await using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT OR IGNORE INTO Tags (Name) VALUES (@name);
-            INSERT OR IGNORE INTO MediaTags (MediaId, TagId)
-            SELECT @id, TagId FROM Tags WHERE Name = @name;
-            """;
-        cmd.Parameters.AddWithValue("@name", tagName);
-        cmd.Parameters.AddWithValue("@id", mediaId);
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        var normalized = NormalizeTagPath(rawTagName);
+        if (normalized.Length == 0) return;
+
+        // Create parent hierarchy nodes (e.g., "Travel" -> "Travel/Hawaii" -> "Travel/Hawaii/Maui")
+        var parts = normalized.Split('/');
+        int? parentId = null;
+        int leafTagId = 0;
+        var currentPath = string.Empty;
+
+        foreach (var part in parts)
+        {
+            currentPath = currentPath.Length == 0 ? part : $"{currentPath}/{part}";
+            await using var upsertTag = conn.CreateCommand();
+            upsertTag.Transaction = tx;
+            upsertTag.CommandText = """
+                INSERT INTO Tags (Name, ParentTagId) VALUES (@name, @parentId)
+                ON CONFLICT(Name) DO UPDATE SET ParentTagId = COALESCE(Tags.ParentTagId, excluded.ParentTagId);
+                SELECT TagId FROM Tags WHERE Name = @name;
+                """;
+            upsertTag.Parameters.AddWithValue("@name", currentPath);
+            upsertTag.Parameters.AddWithValue("@parentId", (object?)parentId ?? DBNull.Value);
+            leafTagId = Convert.ToInt32(await upsertTag.ExecuteScalarAsync(ct).ConfigureAwait(false));
+            parentId = leafTagId;
+        }
+
+        if (leafTagId > 0)
+        {
+            await using var link = conn.CreateCommand();
+            link.Transaction = tx;
+            link.CommandText = "INSERT OR IGNORE INTO MediaTags (MediaId, TagId) VALUES (@id, @tagId);";
+            link.Parameters.AddWithValue("@id", mediaId);
+            link.Parameters.AddWithValue("@tagId", leafTagId);
+            await link.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    internal static string NormalizeTagPath(string rawTag)
+    {
+        if (string.IsNullOrWhiteSpace(rawTag)) return string.Empty;
+        var parts = rawTag
+            .Replace('|', '/')
+            .Replace('\\', '/')
+            .Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return string.Join('/', parts);
     }
 
     private static async Task RefreshFtsRowInternalAsync(

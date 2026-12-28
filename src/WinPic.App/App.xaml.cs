@@ -57,17 +57,25 @@ public partial class App : Application
         Directory.CreateDirectory(appDataRoot);
 
         var catalogDbPath = Path.Combine(appDataRoot, "catalog.db");
+        var settingsPath = Path.Combine(appDataRoot, "settings.json");
         var cacheDir = Path.Combine(appDataRoot, "cache");
 
+        services.AddSingleton<ISettingsService>(_ => new JsonSettingsService(settingsPath));
         services.AddSingleton<ICatalogRepository>(_ => new SqliteCatalogRepository(catalogDbPath));
         services.AddSingleton<IThumbnailCacheStore>(_ => new PackfileThumbnailStore(cacheDir));
         services.AddSingleton<IVideoProcessor, FfmpegVideoProcessor>();
         services.AddSingleton<IMetadataReader, FastMetadataReader>();
+        services.AddSingleton<IMetadataWriter, SafeMetadataWriter>();
+        services.AddSingleton<IMetadataSyncService, BackgroundMetadataSyncService>();
         services.AddSingleton<IImageDecoder, WicSkiaImageDecoder>();
+        services.AddSingleton<IImageAutoRotator, WicImageAutoRotator>();
         services.AddSingleton<ViewportThumbnailScheduler>();
         services.AddSingleton<ViewerPreloadCache>();
         services.AddSingleton<ILibraryIndexer, LibraryIndexer>();
         services.AddSingleton<IFolderWatcherService, FolderWatcherService>();
+        services.AddSingleton<PortableDeviceService>();
+        services.AddSingleton<BatchRenameService>();
+        services.AddSingleton<MediaImportService>();
         services.AddSingleton<MainViewModel>();
 
         return services.BuildServiceProvider();

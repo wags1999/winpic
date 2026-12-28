@@ -37,13 +37,47 @@ public interface ICatalogRepository
     Task<IReadOnlyDictionary<int, MediaItem>> GetMediaBatchByIdsAsync(IReadOnlyList<int> mediaIds, CancellationToken ct = default);
     Task<LibraryStats> GetLibraryStatsAsync(CancellationToken ct = default);
 
-    // Quick Mutations (Phase 1 Inspector)
+    // Quick Mutations (Phase 1 & 2 Inspector / Batch Operations)
     Task SetRatingAsync(IReadOnlyList<int> mediaIds, byte rating, CancellationToken ct = default);
     Task SetFlagAsync(IReadOnlyList<int> mediaIds, MediaFlag flag, CancellationToken ct = default);
     Task SetCaptionAsync(int mediaId, string caption, CancellationToken ct = default);
+    Task SetLocationAsync(IReadOnlyList<int> mediaIds, string locationName, double? latitude, double? longitude, CancellationToken ct = default);
+    Task AdjustDateTakenAsync(IReadOnlyList<int> mediaIds, TimeSpan? offset, DateTimeOffset? fixedDateUtc, CancellationToken ct = default);
     Task AddTagAsync(IReadOnlyList<int> mediaIds, string tagName, CancellationToken ct = default);
     Task RemoveTagAsync(IReadOnlyList<int> mediaIds, string tagName, CancellationToken ct = default);
     Task<IReadOnlyList<(string Name, int Count)>> GetAllTagsAsync(CancellationToken ct = default);
+    Task<IReadOnlyList<TagNode>> GetTagHierarchyAsync(CancellationToken ct = default);
+
+    // Metadata Sync & Import Support (Phase 2)
+    Task<IReadOnlyList<MediaItem>> GetDirtyMetadataItemsAsync(int limit, CancellationToken ct = default);
+    Task<int> GetDirtyMetadataCountAsync(CancellationToken ct = default);
+    Task MarkMetadataSyncedAsync(int mediaId, long? updatedFileModifiedUtcTicks, CancellationToken ct = default);
+    Task<bool> HasMatchingFileAsync(string fileName, long fileSize, CancellationToken ct = default);
+}
+
+public interface IMetadataWriter
+{
+    Task<(bool Success, long? NewFileModifiedUtcTicks, string? Message)> WriteMetadataAsync(
+        MediaItem item,
+        MetadataWritePolicy policy,
+        bool preserveFileModifiedTime,
+        CancellationToken ct = default);
+}
+
+public interface IMetadataSyncService : IDisposable
+{
+    event EventHandler<MetadataSyncStatus>? StatusChanged;
+    MetadataSyncStatus CurrentStatus { get; }
+    void NotifyMetadataDirty();
+    Task SyncNowAsync(CancellationToken ct = default);
+}
+
+public interface ISettingsService
+{
+    AppSettings Current { get; }
+    event EventHandler<AppSettings>? SettingsChanged;
+    Task LoadAsync(CancellationToken ct = default);
+    Task SaveAsync(AppSettings settings, CancellationToken ct = default);
 }
 
 public interface IThumbnailCacheStore : IDisposable
@@ -64,6 +98,12 @@ public interface IImageDecoder
 {
     Task<byte[]?> DecodeThumbnailWebpAsync(string filePath, MediaType mediaType, int maxEdgePx, CancellationToken ct = default);
     Task<DecodedImageBuffer?> DecodeBgraAsync(string filePath, MediaType mediaType, int maxEdgePx, CancellationToken ct = default);
+    byte[]? NormalizeEncodedThumbnailOrientation(byte[] rawEncodedBytes, int maxEdgePx = 220);
+}
+
+public interface IImageAutoRotator
+{
+    Task<bool> AutoRotateFileIfNeededAsync(string filePath, MediaType mediaType, CancellationToken ct = default);
 }
 
 public interface IVideoProcessor
