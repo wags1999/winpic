@@ -1,0 +1,1204 @@
+using System.Text;
+using Microsoft.Data.Sqlite;
+using WinPic.Core.Abstractions;
+using WinPic.Core.Models;
+
+namespace WinPic.Storage;
+
+public sealed class SqliteCatalogRepository : ICatalogRepository
+{
+    private readonly string _connectionString;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+
+    public SqliteCatalogRepository(string databasePath)
+    {
+        var dir = Path.GetDirectoryName(databasePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared,
+            Pooling = true
+        };
+        _connectionString = builder.ToString();
+    }
+
+    private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken ct)
+    {
+        var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct).ConfigureAwait(false);
+        await using var pragma = conn.CreateCommand();
+        pragma.CommandText = """
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -65536;
+            """;
+        await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return conn;
+    }
+
+    public async Task InitializeAsync(CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                PRAGMA mmap_size = 268435456;
+
+                CREATE TABLE IF NOT EXISTS Folders (
+                    FolderId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    Name TEXT NOT NULL,
+                    ParentFolderId INTEGER NULL REFERENCES Folders(FolderId) ON DELETE CASCADE,
+                    IsWatchedRoot INTEGER NOT NULL DEFAULT 0,
+                    LastScannedUtcTicks INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS MediaItems (
+                    MediaId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    FolderId INTEGER NOT NULL REFERENCES Folders(FolderId) ON DELETE CASCADE,
+                    FileName TEXT NOT NULL COLLATE NOCASE,
+                    Extension TEXT NOT NULL COLLATE NOCASE,
+                    MediaType INTEGER NOT NULL DEFAULT 0,
+                    FileSize INTEGER NOT NULL DEFAULT 0,
+                    FileModifiedUtcTicks INTEGER NOT NULL DEFAULT 0,
+                    DateTakenUtcTicks INTEGER NOT NULL DEFAULT 0,
+                    Width INTEGER NOT NULL DEFAULT 0,
+                    Height INTEGER NOT NULL DEFAULT 0,
+                    Orientation INTEGER NOT NULL DEFAULT 1,
+                    DurationMs INTEGER NOT NULL DEFAULT 0,
+                    Rating INTEGER NOT NULL DEFAULT 0,
+                    Flag INTEGER NOT NULL DEFAULT 0,
+                    Caption TEXT NOT NULL DEFAULT '',
+                    Latitude REAL NULL,
+                    Longitude REAL NULL,
+                    LocationName TEXT NOT NULL DEFAULT '',
+                    CameraMakeModel TEXT NOT NULL DEFAULT '',
+                    LensModel TEXT NOT NULL DEFAULT '',
+                    ExposureSummary TEXT NOT NULL DEFAULT '',
+                    VideoCodec TEXT NOT NULL DEFAULT '',
+                    AudioCodec TEXT NOT NULL DEFAULT '',
+                    FrameRate REAL NOT NULL DEFAULT 0,
+                    BitrateKbps INTEGER NOT NULL DEFAULT 0,
+                    NtfsFileId INTEGER NOT NULL DEFAULT 0,
+                    PerceptualHash INTEGER NOT NULL DEFAULT 0,
+                    MetadataExtracted INTEGER NOT NULL DEFAULT 0,
+                    HasHoverSprite INTEGER NOT NULL DEFAULT 0,
+                    HasEdits INTEGER NOT NULL DEFAULT 0,
+                    MetadataDirty INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(FolderId, FileName)
+                );
+
+                CREATE TABLE IF NOT EXISTS Tags (
+                    TagId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL UNIQUE COLLATE NOCASE
+                );
+
+                CREATE TABLE IF NOT EXISTS MediaTags (
+                    MediaId INTEGER NOT NULL REFERENCES MediaItems(MediaId) ON DELETE CASCADE,
+                    TagId INTEGER NOT NULL REFERENCES Tags(TagId) ON DELETE CASCADE,
+                    PRIMARY KEY (MediaId, TagId)
+                );
+
+                CREATE INDEX IF NOT EXISTS IX_Folders_Parent ON Folders(ParentFolderId);
+                CREATE INDEX IF NOT EXISTS IX_Media_DateTaken ON MediaItems(DateTakenUtcTicks DESC, MediaId);
+                CREATE INDEX IF NOT EXISTS IX_Media_Folder_Date ON MediaItems(FolderId, DateTakenUtcTicks DESC);
+                CREATE INDEX IF NOT EXISTS IX_Media_Rating_Flag ON MediaItems(Rating, Flag, DateTakenUtcTicks DESC);
+                CREATE INDEX IF NOT EXISTS IX_Media_Type_Date ON MediaItems(MediaType, DateTakenUtcTicks DESC);
+                CREATE INDEX IF NOT EXISTS IX_Media_PendingMeta ON MediaItems(MetadataExtracted) WHERE MetadataExtracted = 0;
+                CREATE INDEX IF NOT EXISTS IX_Media_NtfsFileId ON MediaItems(NtfsFileId) WHERE NtfsFileId != 0;
+                CREATE INDEX IF NOT EXISTS IX_MediaTags_Tag ON MediaTags(TagId, MediaId);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS MediaSearchFts USING fts5(
+                    FileName,
+                    Caption,
+                    TagsText,
+                    LocationName,
+                    CameraMakeModel,
+                    FolderPath,
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+                """;
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<FolderNode> AddOrUpdateWatchedFolderAsync(string path, CancellationToken ct = default)
+    {
+        var normalized = NormalizePath(path);
+        var id = await GetOrCreateFolderIdAsync(normalized, null, isWatchedRoot: true, ct).ConfigureAwait(false);
+        return new FolderNode
+        {
+            FolderId = id,
+            Path = normalized,
+            Name = GetFolderDisplayName(normalized),
+            IsWatchedRoot = true
+        };
+    }
+
+    public async Task RemoveWatchedFolderAsync(int folderId, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var getPathCmd = conn.CreateCommand();
+            getPathCmd.Transaction = tx;
+            getPathCmd.CommandText = "SELECT Path FROM Folders WHERE FolderId = @id;";
+            getPathCmd.Parameters.AddWithValue("@id", folderId);
+            var rootPath = (string?)await getPathCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+
+            if (rootPath is not null)
+            {
+                var prefix = rootPath.EndsWith('\\') ? rootPath : rootPath + "\\";
+                await using var delFts = conn.CreateCommand();
+                delFts.Transaction = tx;
+                delFts.CommandText = """
+                    DELETE FROM MediaSearchFts WHERE rowid IN (
+                        SELECT m.MediaId FROM MediaItems m
+                        JOIN Folders f ON f.FolderId = m.FolderId
+                        WHERE f.FolderId = @id OR f.Path LIKE @prefix
+                    );
+                    """;
+                delFts.Parameters.AddWithValue("@id", folderId);
+                delFts.Parameters.AddWithValue("@prefix", prefix + "%");
+                await delFts.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                await using var delFolders = conn.CreateCommand();
+                delFolders.Transaction = tx;
+                delFolders.CommandText = "DELETE FROM Folders WHERE FolderId = @id OR Path LIKE @prefix;";
+                delFolders.Parameters.AddWithValue("@id", folderId);
+                delFolders.Parameters.AddWithValue("@prefix", prefix + "%");
+                await delFolders.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<int> GetOrCreateFolderIdAsync(string folderPath, int? parentFolderId, bool isWatchedRoot, CancellationToken ct = default)
+    {
+        var normalized = NormalizePath(folderPath);
+        var name = GetFolderDisplayName(normalized);
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            return await GetOrCreateFolderIdInternalAsync(conn, null, normalized, name, parentFolderId, isWatchedRoot, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private static async Task<int> GetOrCreateFolderIdInternalAsync(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string normalizedPath,
+        string name,
+        int? parentFolderId,
+        bool isWatchedRoot,
+        CancellationToken ct)
+    {
+        await using var upsert = conn.CreateCommand();
+        upsert.Transaction = tx;
+        upsert.CommandText = """
+            INSERT INTO Folders (Path, Name, ParentFolderId, IsWatchedRoot)
+            VALUES (@path, @name, @parentId, @isRoot)
+            ON CONFLICT(Path) DO UPDATE SET
+                IsWatchedRoot = CASE WHEN excluded.IsWatchedRoot = 1 THEN 1 ELSE Folders.IsWatchedRoot END,
+                ParentFolderId = COALESCE(Folders.ParentFolderId, excluded.ParentFolderId);
+            SELECT FolderId FROM Folders WHERE Path = @path;
+            """;
+        upsert.Parameters.AddWithValue("@path", normalizedPath);
+        upsert.Parameters.AddWithValue("@name", name);
+        upsert.Parameters.AddWithValue("@parentId", (object?)parentFolderId ?? DBNull.Value);
+        upsert.Parameters.AddWithValue("@isRoot", isWatchedRoot ? 1 : 0);
+
+        var result = await upsert.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return Convert.ToInt32(result);
+    }
+
+    public async Task<IReadOnlyList<FolderNode>> GetFoldersAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT f.FolderId, f.Path, f.Name, f.ParentFolderId, f.IsWatchedRoot, f.LastScannedUtcTicks,
+                   (SELECT COUNT(*) FROM MediaItems m WHERE m.FolderId = f.FolderId) AS ItemCount
+            FROM Folders f
+            ORDER BY f.IsWatchedRoot DESC, f.Path ASC;
+            """;
+
+        var list = new List<FolderNode>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(new FolderNode
+            {
+                FolderId = reader.GetInt32(0),
+                Path = reader.GetString(1),
+                Name = reader.GetString(2),
+                ParentFolderId = reader.IsDBNull(3) ? null : reader.GetInt32(3),
+                IsWatchedRoot = reader.GetInt32(4) != 0,
+                LastScannedUtcTicks = reader.GetInt64(5),
+                ItemCount = reader.GetInt32(6)
+            });
+        }
+        return list;
+    }
+
+    public async Task UpdateFolderScanTimeAsync(int folderId, long utcTicks, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE Folders SET LastScannedUtcTicks = @ticks WHERE FolderId = @id;";
+            cmd.Parameters.AddWithValue("@ticks", utcTicks);
+            cmd.Parameters.AddWithValue("@id", folderId);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<(int MediaId, string FilePath, MediaType MediaType)>> BulkUpsertFileStubsAsync(
+        IReadOnlyList<DiscoveredFileStub> stubs,
+        CancellationToken ct = default)
+    {
+        if (stubs.Count == 0) return [];
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var upsertCmd = conn.CreateCommand();
+            upsertCmd.Transaction = tx;
+            upsertCmd.CommandText = """
+                INSERT INTO MediaItems (
+                    FolderId, FileName, Extension, MediaType, FileSize,
+                    FileModifiedUtcTicks, DateTakenUtcTicks, NtfsFileId, MetadataExtracted
+                )
+                VALUES (
+                    @folderId, @fileName, @ext, @mediaType, @size,
+                    @modTicks, @modTicks, @ntfsId, 0
+                )
+                ON CONFLICT(FolderId, FileName) DO UPDATE SET
+                    FileSize = excluded.FileSize,
+                    NtfsFileId = CASE WHEN excluded.NtfsFileId != 0 THEN excluded.NtfsFileId ELSE MediaItems.NtfsFileId END,
+                    MetadataExtracted = CASE
+                        WHEN MediaItems.FileModifiedUtcTicks != excluded.FileModifiedUtcTicks
+                             OR MediaItems.FileSize != excluded.FileSize THEN 0
+                        ELSE MediaItems.MetadataExtracted
+                    END,
+                    FileModifiedUtcTicks = excluded.FileModifiedUtcTicks
+                RETURNING MediaId, MetadataExtracted;
+                """;
+
+            var pFolderId = upsertCmd.Parameters.Add("@folderId", SqliteType.Integer);
+            var pFileName = upsertCmd.Parameters.Add("@fileName", SqliteType.Text);
+            var pExt = upsertCmd.Parameters.Add("@ext", SqliteType.Text);
+            var pType = upsertCmd.Parameters.Add("@mediaType", SqliteType.Integer);
+            var pSize = upsertCmd.Parameters.Add("@size", SqliteType.Integer);
+            var pMod = upsertCmd.Parameters.Add("@modTicks", SqliteType.Integer);
+            var pNtfs = upsertCmd.Parameters.Add("@ntfsId", SqliteType.Integer);
+            upsertCmd.Prepare();
+
+            await using var ftsDel = conn.CreateCommand();
+            ftsDel.Transaction = tx;
+            ftsDel.CommandText = "DELETE FROM MediaSearchFts WHERE rowid = @id;";
+            var pFtsDelId = ftsDel.Parameters.Add("@id", SqliteType.Integer);
+            ftsDel.Prepare();
+
+            await using var ftsIns = conn.CreateCommand();
+            ftsIns.Transaction = tx;
+            ftsIns.CommandText = """
+                INSERT INTO MediaSearchFts (rowid, FileName, Caption, TagsText, LocationName, CameraMakeModel, FolderPath)
+                VALUES (@id, @fileName, '', '', '', '', @folderPath);
+                """;
+            var pFtsId = ftsIns.Parameters.Add("@id", SqliteType.Integer);
+            var pFtsName = ftsIns.Parameters.Add("@fileName", SqliteType.Text);
+            var pFtsFolder = ftsIns.Parameters.Add("@folderPath", SqliteType.Text);
+            ftsIns.Prepare();
+
+            var needsMetadata = new List<(int MediaId, string FilePath, MediaType MediaType)>();
+
+            foreach (var stub in stubs)
+            {
+                pFolderId.Value = stub.FolderId;
+                pFileName.Value = stub.FileName;
+                pExt.Value = stub.Extension;
+                pType.Value = (int)stub.MediaType;
+                pSize.Value = stub.FileSize;
+                pMod.Value = stub.FileModifiedUtcTicks;
+                pNtfs.Value = stub.NtfsFileId;
+
+                await using var reader = await upsertCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    var mediaId = reader.GetInt32(0);
+                    var extracted = reader.GetInt32(1) != 0;
+                    if (!extracted)
+                    {
+                        needsMetadata.Add((mediaId, Path.Combine(stub.FolderPath, stub.FileName), stub.MediaType));
+
+                        pFtsDelId.Value = mediaId;
+                        await ftsDel.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                        pFtsId.Value = mediaId;
+                        pFtsName.Value = stub.FileName;
+                        pFtsFolder.Value = stub.FolderPath;
+                        await ftsIns.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    }
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return needsMetadata;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task BulkUpdateMetadataAsync(
+        IReadOnlyList<(int MediaId, ExtractedMetadata Metadata)> updates,
+        CancellationToken ct = default)
+    {
+        if (updates.Count == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var updateCmd = conn.CreateCommand();
+            updateCmd.Transaction = tx;
+            updateCmd.CommandText = """
+                UPDATE MediaItems SET
+                    DateTakenUtcTicks = CASE WHEN @dateTaken > 0 THEN @dateTaken ELSE DateTakenUtcTicks END,
+                    Width = CASE WHEN @w > 0 THEN @w ELSE Width END,
+                    Height = CASE WHEN @h > 0 THEN @h ELSE Height END,
+                    Orientation = @orient,
+                    DurationMs = CASE WHEN @dur > 0 THEN @dur ELSE DurationMs END,
+                    Rating = CASE WHEN @rating IS NOT NULL AND Rating = 0 THEN @rating ELSE Rating END,
+                    Caption = CASE WHEN @caption != '' AND Caption = '' THEN @caption ELSE Caption END,
+                    Latitude = COALESCE(@lat, Latitude),
+                    Longitude = COALESCE(@lon, Longitude),
+                    CameraMakeModel = @camera,
+                    LensModel = @lens,
+                    ExposureSummary = @exposure,
+                    VideoCodec = @vcodec,
+                    AudioCodec = @acodec,
+                    FrameRate = @fps,
+                    BitrateKbps = @bitrate,
+                    MetadataExtracted = 1
+                WHERE MediaId = @id;
+                """;
+
+            var pId = updateCmd.Parameters.Add("@id", SqliteType.Integer);
+            var pDate = updateCmd.Parameters.Add("@dateTaken", SqliteType.Integer);
+            var pW = updateCmd.Parameters.Add("@w", SqliteType.Integer);
+            var pH = updateCmd.Parameters.Add("@h", SqliteType.Integer);
+            var pOrient = updateCmd.Parameters.Add("@orient", SqliteType.Integer);
+            var pDur = updateCmd.Parameters.Add("@dur", SqliteType.Integer);
+            var pRating = updateCmd.Parameters.Add("@rating", SqliteType.Integer);
+            var pCaption = updateCmd.Parameters.Add("@caption", SqliteType.Text);
+            var pLat = updateCmd.Parameters.Add("@lat", SqliteType.Real);
+            var pLon = updateCmd.Parameters.Add("@lon", SqliteType.Real);
+            var pCamera = updateCmd.Parameters.Add("@camera", SqliteType.Text);
+            var pLens = updateCmd.Parameters.Add("@lens", SqliteType.Text);
+            var pExp = updateCmd.Parameters.Add("@exposure", SqliteType.Text);
+            var pVCodec = updateCmd.Parameters.Add("@vcodec", SqliteType.Text);
+            var pACodec = updateCmd.Parameters.Add("@acodec", SqliteType.Text);
+            var pFps = updateCmd.Parameters.Add("@fps", SqliteType.Real);
+            var pBitrate = updateCmd.Parameters.Add("@bitrate", SqliteType.Integer);
+            updateCmd.Prepare();
+
+            foreach (var (mediaId, m) in updates)
+            {
+                pId.Value = mediaId;
+                pDate.Value = m.DateTakenUtcTicks;
+                pW.Value = m.Width;
+                pH.Value = m.Height;
+                pOrient.Value = m.Orientation;
+                pDur.Value = m.DurationMs;
+                pRating.Value = m.Rating.HasValue ? (object)m.Rating.Value : DBNull.Value;
+                pCaption.Value = m.Caption ?? string.Empty;
+                pLat.Value = m.Latitude.HasValue ? (object)m.Latitude.Value : DBNull.Value;
+                pLon.Value = m.Longitude.HasValue ? (object)m.Longitude.Value : DBNull.Value;
+                pCamera.Value = m.CameraMakeModel ?? string.Empty;
+                pLens.Value = m.LensModel ?? string.Empty;
+                pExp.Value = m.ExposureSummary ?? string.Empty;
+                pVCodec.Value = m.VideoCodec ?? string.Empty;
+                pACodec.Value = m.AudioCodec ?? string.Empty;
+                pFps.Value = m.FrameRate;
+                pBitrate.Value = m.BitrateKbps;
+                await updateCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                if (m.Tags.Count > 0)
+                {
+                    foreach (var tag in m.Tags)
+                    {
+                        var trimmed = tag.Trim();
+                        if (trimmed.Length == 0) continue;
+                        await AttachTagInternalAsync(conn, tx, mediaId, trimmed, ct).ConfigureAwait(false);
+                    }
+                }
+
+                await RefreshFtsRowInternalAsync(conn, tx, mediaId, ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<(int MediaId, string FilePath, MediaType MediaType)>> GetPendingMetadataItemsAsync(
+        int limit,
+        CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT m.MediaId, f.Path, m.FileName, m.MediaType
+            FROM MediaItems m
+            JOIN Folders f ON f.FolderId = m.FolderId
+            WHERE m.MetadataExtracted = 0
+            LIMIT @limit;
+            """;
+        cmd.Parameters.AddWithValue("@limit", limit);
+
+        var result = new List<(int, string, MediaType)>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            result.Add((
+                reader.GetInt32(0),
+                Path.Combine(reader.GetString(1), reader.GetString(2)),
+                (MediaType)reader.GetInt32(3)));
+        }
+        return result;
+    }
+
+    public async Task MarkHoverSpriteReadyAsync(int mediaId, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE MediaItems SET HasHoverSprite = 1 WHERE MediaId = @id;";
+            cmd.Parameters.AddWithValue("@id", mediaId);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<bool> TryMoveMediaAsync(string oldPath, string newPath, long ntfsFileId, CancellationToken ct = default)
+    {
+        var oldFolder = NormalizePath(Path.GetDirectoryName(oldPath) ?? string.Empty);
+        var oldName = Path.GetFileName(oldPath);
+        var newFolder = NormalizePath(Path.GetDirectoryName(newPath) ?? string.Empty);
+        var newName = Path.GetFileName(newPath);
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            int? mediaId = null;
+
+            await using (var findCmd = conn.CreateCommand())
+            {
+                findCmd.Transaction = tx;
+                findCmd.CommandText = """
+                    SELECT m.MediaId
+                    FROM MediaItems m
+                    JOIN Folders f ON f.FolderId = m.FolderId
+                    WHERE f.Path = @oldFolder AND m.FileName = @oldName
+                    LIMIT 1;
+                    """;
+                findCmd.Parameters.AddWithValue("@oldFolder", oldFolder);
+                findCmd.Parameters.AddWithValue("@oldName", oldName);
+                var obj = await findCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (obj is not null) mediaId = Convert.ToInt32(obj);
+            }
+
+            if (mediaId is null && ntfsFileId != 0)
+            {
+                await using var findById = conn.CreateCommand();
+                findById.Transaction = tx;
+                findById.CommandText = "SELECT MediaId FROM MediaItems WHERE NtfsFileId = @ntfsId LIMIT 1;";
+                findById.Parameters.AddWithValue("@ntfsId", ntfsFileId);
+                var obj = await findById.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (obj is not null) mediaId = Convert.ToInt32(obj);
+            }
+
+            if (mediaId is null)
+            {
+                await tx.RollbackAsync(ct).ConfigureAwait(false);
+                return false;
+            }
+
+            var newFolderId = await GetOrCreateFolderIdInternalAsync(
+                conn, tx, newFolder, GetFolderDisplayName(newFolder), null, false, ct).ConfigureAwait(false);
+
+            await using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText = """
+                    UPDATE MediaItems
+                    SET FolderId = @newFolderId, FileName = @newName, Extension = @newExt
+                    WHERE MediaId = @id;
+                    """;
+                upd.Parameters.AddWithValue("@newFolderId", newFolderId);
+                upd.Parameters.AddWithValue("@newName", newName);
+                upd.Parameters.AddWithValue("@newExt", Path.GetExtension(newName));
+                upd.Parameters.AddWithValue("@id", mediaId.Value);
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await RefreshFtsRowInternalAsync(conn, tx, mediaId.Value, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task DeleteMediaByPathAsync(string filePath, CancellationToken ct = default)
+    {
+        var folder = NormalizePath(Path.GetDirectoryName(filePath) ?? string.Empty);
+        var name = Path.GetFileName(filePath);
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var findCmd = conn.CreateCommand();
+            findCmd.Transaction = tx;
+            findCmd.CommandText = """
+                SELECT m.MediaId FROM MediaItems m
+                JOIN Folders f ON f.FolderId = m.FolderId
+                WHERE f.Path = @folder AND m.FileName = @name;
+                """;
+            findCmd.Parameters.AddWithValue("@folder", folder);
+            findCmd.Parameters.AddWithValue("@name", name);
+            var obj = await findCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (obj is not null)
+            {
+                var id = Convert.ToInt32(obj);
+                await using var delFts = conn.CreateCommand();
+                delFts.Transaction = tx;
+                delFts.CommandText = "DELETE FROM MediaSearchFts WHERE rowid = @id;";
+                delFts.Parameters.AddWithValue("@id", id);
+                await delFts.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                await using var delItem = conn.CreateCommand();
+                delItem.Transaction = tx;
+                delItem.CommandText = "DELETE FROM MediaItems WHERE MediaId = @id;";
+                delItem.Parameters.AddWithValue("@id", id);
+                await delItem.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<int> PruneMissingFilesInFolderAsync(int folderId, IReadOnlySet<string> existingFileNames, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            var toDelete = new List<int>();
+            await using (var selectCmd = conn.CreateCommand())
+            {
+                selectCmd.Transaction = tx;
+                selectCmd.CommandText = "SELECT MediaId, FileName FROM MediaItems WHERE FolderId = @folderId;";
+                selectCmd.Parameters.AddWithValue("@folderId", folderId);
+                await using var reader = await selectCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    var name = reader.GetString(1);
+                    if (!existingFileNames.Contains(name))
+                    {
+                        toDelete.Add(reader.GetInt32(0));
+                    }
+                }
+            }
+
+            if (toDelete.Count > 0)
+            {
+                await using var delFts = conn.CreateCommand();
+                delFts.Transaction = tx;
+                delFts.CommandText = "DELETE FROM MediaSearchFts WHERE rowid = @id;";
+                var pFtsId = delFts.Parameters.Add("@id", SqliteType.Integer);
+                delFts.Prepare();
+
+                await using var delItem = conn.CreateCommand();
+                delItem.Transaction = tx;
+                delItem.CommandText = "DELETE FROM MediaItems WHERE MediaId = @id;";
+                var pItemId = delItem.Parameters.Add("@id", SqliteType.Integer);
+                delItem.Prepare();
+
+                foreach (var id in toDelete)
+                {
+                    pFtsId.Value = id;
+                    await delFts.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    pItemId.Value = id;
+                    await delItem.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return toDelete.Count;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<MediaIndexSlot[]> QueryIndexSlotsAsync(MediaQuery query, CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+
+        var sb = new StringBuilder("""
+            SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                   m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                   m.HasHoverSprite, m.HasEdits
+            FROM MediaItems m
+            """);
+        sb.AppendLine();
+
+        var where = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(query.SearchText))
+        {
+            var ftsExpr = BuildFtsMatchQuery(query.SearchText);
+            if (!string.IsNullOrEmpty(ftsExpr))
+            {
+                sb.AppendLine("JOIN MediaSearchFts fts ON fts.rowid = m.MediaId");
+                where.Add("MediaSearchFts MATCH @fts");
+                cmd.Parameters.AddWithValue("@fts", ftsExpr);
+            }
+        }
+
+        if (query.FolderId.HasValue)
+        {
+            if (query.IncludeSubfolders)
+            {
+                sb.AppendLine("JOIN Folders f ON f.FolderId = m.FolderId");
+                where.Add("(m.FolderId = @folderId OR f.Path LIKE (SELECT Path || '\\%' FROM Folders WHERE FolderId = @folderId))");
+            }
+            else
+            {
+                where.Add("m.FolderId = @folderId");
+            }
+            cmd.Parameters.AddWithValue("@folderId", query.FolderId.Value);
+        }
+
+        if (query.MediaTypeFilter.HasValue)
+        {
+            where.Add("m.MediaType = @mediaType");
+            cmd.Parameters.AddWithValue("@mediaType", (int)query.MediaTypeFilter.Value);
+        }
+
+        if (query.MinRating.HasValue)
+        {
+            where.Add("m.Rating >= @minRating");
+            cmd.Parameters.AddWithValue("@minRating", query.MinRating.Value);
+        }
+
+        if (query.FlagFilter.HasValue)
+        {
+            where.Add("m.Flag = @flag");
+            cmd.Parameters.AddWithValue("@flag", (int)query.FlagFilter.Value);
+        }
+
+        if (query.DateFromUtcTicks.HasValue)
+        {
+            where.Add("m.DateTakenUtcTicks >= @dateFrom");
+            cmd.Parameters.AddWithValue("@dateFrom", query.DateFromUtcTicks.Value);
+        }
+
+        if (query.DateToUtcTicks.HasValue)
+        {
+            where.Add("m.DateTakenUtcTicks <= @dateTo");
+            cmd.Parameters.AddWithValue("@dateTo", query.DateToUtcTicks.Value);
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.TagFilter))
+        {
+            sb.AppendLine("JOIN MediaTags mt ON mt.MediaId = m.MediaId JOIN Tags t ON t.TagId = mt.TagId");
+            where.Add("t.Name = @tagName");
+            cmd.Parameters.AddWithValue("@tagName", query.TagFilter.Trim());
+        }
+
+        if (where.Count > 0)
+        {
+            sb.Append("WHERE ").AppendLine(string.Join(" AND ", where));
+        }
+
+        var dir = query.SortDirection == SortDirection.Ascending ? "ASC" : "DESC";
+        var orderCol = query.SortField switch
+        {
+            MediaSortField.DateModified => "m.FileModifiedUtcTicks",
+            MediaSortField.FileName => "m.FileName",
+            MediaSortField.FileSize => "m.FileSize",
+            MediaSortField.Rating => "m.Rating",
+            MediaSortField.Dimensions => "(m.Width * m.Height)",
+            _ => "m.DateTakenUtcTicks"
+        };
+        sb.Append($"ORDER BY {orderCol} {dir}, m.MediaId {dir};");
+
+        cmd.CommandText = sb.ToString();
+
+        var results = new List<MediaIndexSlot>(1024);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var dateTaken = reader.GetInt64(2);
+            if (dateTaken <= 0) dateTaken = reader.GetInt64(3);
+            var w = reader.GetInt32(5);
+            var h = reader.GetInt32(6);
+
+            results.Add(new MediaIndexSlot(
+                MediaId: reader.GetInt32(0),
+                FolderId: reader.GetInt32(1),
+                DateTakenUtcTicks: dateTaken,
+                DurationMs: reader.GetInt32(4),
+                AspectRatioThousandths: MediaIndexSlot.EncodeAspectRatio(w, h),
+                MediaType: (MediaType)reader.GetInt32(7),
+                Rating: (byte)reader.GetInt32(8),
+                Flag: (MediaFlag)reader.GetInt32(9),
+                HasHoverSprite: reader.GetInt32(10) != 0,
+                HasEdits: reader.GetInt32(11) != 0));
+        }
+
+        return [.. results];
+    }
+
+    public async Task<MediaItem?> GetMediaByIdAsync(int mediaId, CancellationToken ct = default)
+    {
+        var map = await GetMediaBatchByIdsAsync([mediaId], ct).ConfigureAwait(false);
+        return map.GetValueOrDefault(mediaId);
+    }
+
+    public async Task<IReadOnlyDictionary<int, MediaItem>> GetMediaBatchByIdsAsync(IReadOnlyList<int> mediaIds, CancellationToken ct = default)
+    {
+        var dict = new Dictionary<int, MediaItem>(mediaIds.Count);
+        if (mediaIds.Count == 0) return dict;
+
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        var idList = string.Join(',', mediaIds.Distinct());
+
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = $"""
+                SELECT m.MediaId, m.FolderId, f.Path, m.FileName, m.Extension, m.MediaType,
+                       m.FileSize, m.FileModifiedUtcTicks, m.DateTakenUtcTicks,
+                       m.Width, m.Height, m.Orientation, m.DurationMs,
+                       m.Rating, m.Flag, m.Caption, m.Latitude, m.Longitude, m.LocationName,
+                       m.CameraMakeModel, m.LensModel, m.ExposureSummary,
+                       m.VideoCodec, m.AudioCodec, m.FrameRate, m.BitrateKbps,
+                       m.NtfsFileId, m.PerceptualHash, m.MetadataExtracted,
+                       m.HasHoverSprite, m.HasEdits, m.MetadataDirty
+                FROM MediaItems m
+                JOIN Folders f ON f.FolderId = m.FolderId
+                WHERE m.MediaId IN ({idList});
+                """;
+
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var item = new MediaItem
+                {
+                    MediaId = r.GetInt32(0),
+                    FolderId = r.GetInt32(1),
+                    FolderPath = r.GetString(2),
+                    FileName = r.GetString(3),
+                    Extension = r.GetString(4),
+                    MediaType = (MediaType)r.GetInt32(5),
+                    FileSize = r.GetInt64(6),
+                    FileModifiedUtcTicks = r.GetInt64(7),
+                    DateTakenUtcTicks = r.GetInt64(8),
+                    Width = r.GetInt32(9),
+                    Height = r.GetInt32(10),
+                    Orientation = (ushort)r.GetInt32(11),
+                    DurationMs = r.GetInt32(12),
+                    Rating = (byte)r.GetInt32(13),
+                    Flag = (MediaFlag)r.GetInt32(14),
+                    Caption = r.GetString(15),
+                    Latitude = r.IsDBNull(16) ? null : r.GetDouble(16),
+                    Longitude = r.IsDBNull(17) ? null : r.GetDouble(17),
+                    LocationName = r.GetString(18),
+                    CameraMakeModel = r.GetString(19),
+                    LensModel = r.GetString(20),
+                    ExposureSummary = r.GetString(21),
+                    VideoCodec = r.GetString(22),
+                    AudioCodec = r.GetString(23),
+                    FrameRate = r.GetDouble(24),
+                    BitrateKbps = r.GetInt32(25),
+                    NtfsFileId = r.GetInt64(26),
+                    PerceptualHash = r.GetInt64(27),
+                    MetadataExtracted = r.GetInt32(28) != 0,
+                    HasHoverSprite = r.GetInt32(29) != 0,
+                    HasEdits = r.GetInt32(30) != 0,
+                    MetadataDirty = r.GetInt32(31) != 0
+                };
+                dict[item.MediaId] = item;
+            }
+        }
+
+        // Load tags for this batch
+        var tagsByMedia = new Dictionary<int, List<string>>();
+        await using (var tagCmd = conn.CreateCommand())
+        {
+            tagCmd.CommandText = $"""
+                SELECT mt.MediaId, t.Name
+                FROM MediaTags mt
+                JOIN Tags t ON t.TagId = mt.TagId
+                WHERE mt.MediaId IN ({idList})
+                ORDER BY t.Name ASC;
+                """;
+            await using var r = await tagCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var id = r.GetInt32(0);
+                if (!tagsByMedia.TryGetValue(id, out var list))
+                {
+                    list = [];
+                    tagsByMedia[id] = list;
+                }
+                list.Add(r.GetString(1));
+            }
+        }
+
+        foreach (var (id, tags) in tagsByMedia)
+        {
+            if (dict.TryGetValue(id, out var item))
+            {
+                item.Tags = tags;
+            }
+        }
+
+        return dict;
+    }
+
+    public async Task<LibraryStats> GetLibraryStatsAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN MediaType IN (0, 3) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MediaType = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MediaType = 2 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN Flag = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN Rating >= 4 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(FileSize), 0)
+            FROM MediaItems;
+            """;
+
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            return new LibraryStats(
+                r.GetInt32(0),
+                r.GetInt32(1),
+                r.GetInt32(2),
+                r.GetInt32(3),
+                r.GetInt32(4),
+                r.GetInt32(5),
+                r.GetInt64(6));
+        }
+
+        return new LibraryStats(0, 0, 0, 0, 0, 0, 0);
+    }
+
+    public async Task SetRatingAsync(IReadOnlyList<int> mediaIds, byte rating, CancellationToken ct = default)
+    {
+        if (mediaIds.Count == 0) return;
+        rating = Math.Min((byte)5, rating);
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            var idList = string.Join(',', mediaIds.Distinct());
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"UPDATE MediaItems SET Rating = @r, MetadataDirty = 1 WHERE MediaId IN ({idList});";
+            cmd.Parameters.AddWithValue("@r", rating);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task SetFlagAsync(IReadOnlyList<int> mediaIds, MediaFlag flag, CancellationToken ct = default)
+    {
+        if (mediaIds.Count == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            var idList = string.Join(',', mediaIds.Distinct());
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"UPDATE MediaItems SET Flag = @f WHERE MediaId IN ({idList});";
+            cmd.Parameters.AddWithValue("@f", (int)flag);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task SetCaptionAsync(int mediaId, string caption, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE MediaItems SET Caption = @cap, MetadataDirty = 1 WHERE MediaId = @id;";
+            cmd.Parameters.AddWithValue("@cap", caption.Trim());
+            cmd.Parameters.AddWithValue("@id", mediaId);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+            await RefreshFtsRowInternalAsync(conn, tx, mediaId, ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task AddTagAsync(IReadOnlyList<int> mediaIds, string tagName, CancellationToken ct = default)
+    {
+        var trimmed = tagName.Trim();
+        if (mediaIds.Count == 0 || trimmed.Length == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            foreach (var id in mediaIds.Distinct())
+            {
+                await AttachTagInternalAsync(conn, tx, id, trimmed, ct).ConfigureAwait(false);
+                await using var dirty = conn.CreateCommand();
+                dirty.Transaction = tx;
+                dirty.CommandText = "UPDATE MediaItems SET MetadataDirty = 1 WHERE MediaId = @id;";
+                dirty.Parameters.AddWithValue("@id", id);
+                await dirty.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                await RefreshFtsRowInternalAsync(conn, tx, id, ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task RemoveTagAsync(IReadOnlyList<int> mediaIds, string tagName, CancellationToken ct = default)
+    {
+        var trimmed = tagName.Trim();
+        if (mediaIds.Count == 0 || trimmed.Length == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            foreach (var id in mediaIds.Distinct())
+            {
+                await using var del = conn.CreateCommand();
+                del.Transaction = tx;
+                del.CommandText = """
+                    DELETE FROM MediaTags
+                    WHERE MediaId = @id AND TagId = (SELECT TagId FROM Tags WHERE Name = @name);
+                    """;
+                del.Parameters.AddWithValue("@id", id);
+                del.Parameters.AddWithValue("@name", trimmed);
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+                await RefreshFtsRowInternalAsync(conn, tx, id, ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<(string Name, int Count)>> GetAllTagsAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT t.Name, COUNT(mt.MediaId) AS Cnt
+            FROM Tags t
+            JOIN MediaTags mt ON mt.TagId = t.TagId
+            GROUP BY t.TagId, t.Name
+            ORDER BY Cnt DESC, t.Name ASC;
+            """;
+
+        var list = new List<(string, int)>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add((r.GetString(0), r.GetInt32(1)));
+        }
+        return list;
+    }
+
+    private static async Task AttachTagInternalAsync(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        int mediaId,
+        string tagName,
+        CancellationToken ct)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT OR IGNORE INTO Tags (Name) VALUES (@name);
+            INSERT OR IGNORE INTO MediaTags (MediaId, TagId)
+            SELECT @id, TagId FROM Tags WHERE Name = @name;
+            """;
+        cmd.Parameters.AddWithValue("@name", tagName);
+        cmd.Parameters.AddWithValue("@id", mediaId);
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task RefreshFtsRowInternalAsync(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        int mediaId,
+        CancellationToken ct)
+    {
+        await using var del = conn.CreateCommand();
+        del.Transaction = tx;
+        del.CommandText = "DELETE FROM MediaSearchFts WHERE rowid = @id;";
+        del.Parameters.AddWithValue("@id", mediaId);
+        await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+        await using var ins = conn.CreateCommand();
+        ins.Transaction = tx;
+        ins.CommandText = """
+            INSERT INTO MediaSearchFts (rowid, FileName, Caption, TagsText, LocationName, CameraMakeModel, FolderPath)
+            SELECT m.MediaId, m.FileName, m.Caption,
+                   COALESCE((SELECT GROUP_CONCAT(t.Name, ' ') FROM MediaTags mt JOIN Tags t ON t.TagId = mt.TagId WHERE mt.MediaId = m.MediaId), ''),
+                   m.LocationName, m.CameraMakeModel, f.Path
+            FROM MediaItems m
+            JOIN Folders f ON f.FolderId = m.FolderId
+            WHERE m.MediaId = @id;
+            """;
+        ins.Parameters.AddWithValue("@id", mediaId);
+        await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    internal static string BuildFtsMatchQuery(string rawQuery)
+    {
+        var tokens = rawQuery
+            .Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        var cleaned = new List<string>(tokens.Length);
+        foreach (var token in tokens)
+        {
+            var sb = new StringBuilder(token.Length);
+            foreach (var ch in token)
+            {
+                if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '-')
+                {
+                    sb.Append(ch);
+                }
+            }
+            if (sb.Length > 0)
+            {
+                cleaned.Add($"\"{sb}\"*");
+            }
+        }
+
+        return string.Join(" AND ", cleaned);
+    }
+
+    private static string NormalizePath(string path)
+    {
+        var full = Path.GetFullPath(path);
+        return full.Length > 3 ? full.TrimEnd('\\', '/') : full;
+    }
+
+    private static string GetFolderDisplayName(string normalizedPath)
+    {
+        var name = Path.GetFileName(normalizedPath);
+        return string.IsNullOrEmpty(name) ? normalizedPath : name;
+    }
+}

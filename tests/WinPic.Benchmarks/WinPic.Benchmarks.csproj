@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>WinPic.Benchmarks</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\WinPic.Core\WinPic.Core.csproj" />
+    <ProjectReference Include="..\..\src\WinPic.Storage\WinPic.Storage.csproj" />
+    <ProjectReference Include="..\..\src\WinPic.Metadata\WinPic.Metadata.csproj" />
+    <ProjectReference Include="..\..\src\WinPic.Imaging\WinPic.Imaging.csproj" />
+  </ItemGroup>
+</Project>

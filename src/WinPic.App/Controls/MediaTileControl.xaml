@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="WinPic.App.Controls.MediaTileControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    PointerEntered="OnPointerEntered"
+    PointerMoved="OnPointerMoved"
+    PointerExited="OnPointerExited"
+    Tapped="OnTapped"
+    DoubleTapped="OnDoubleTapped">
+
+    <Border
+        x:Name="RootBorder"
+        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+        BorderThickness="2"
+        CornerRadius="6"
+        Margin="3">
+        <Grid>
+            <!-- Instant Lightweight Placeholder Icon (shown immediately while background thread decodes thumbnail) -->
+            <FontIcon
+                x:Name="PlaceholderIcon"
+                Glyph="&#xE91B;"
+                FontSize="34"
+                Opacity="0.28"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center" />
+
+            <!-- Primary Thumbnail Image -->
+            <Image
+                x:Name="ThumbImage"
+                Stretch="UniformToFill"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center" />
+
+            <!-- Video Hover Scrubbing Sprite Canvas -->
+            <Canvas
+                x:Name="HoverSpriteHost"
+                Visibility="Collapsed"
+                IsHitTestVisible="False">
+                <Image
+                    x:Name="HoverSpriteImage"
+                    Stretch="Fill" />
+            </Canvas>
+
+            <!-- Subtle Hover Scrub Progress Bar -->
+            <Border
+                x:Name="ScrubTrack"
+                Visibility="Collapsed"
+                Height="3"
+                VerticalAlignment="Bottom"
+                Background="#66000000">
+                <Border
+                    x:Name="ScrubIndicator"
+                    HorizontalAlignment="Left"
+                    Width="0"
+                    Background="{ThemeResource SystemAccentColorLight1}" />
+            </Border>
+
+            <!-- Top-Left RAW / Flag Badge -->
+            <StackPanel
+                Orientation="Horizontal"
+                Spacing="4"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                Margin="6">
+                <Border
+                    x:Name="RawBadge"
+                    Visibility="Collapsed"
+                    Background="#CC1A1A1A"
+                    CornerRadius="4"
+                    Padding="5,2">
+                    <TextBlock Text="RAW" FontSize="10" FontWeight="SemiBold" Foreground="White" />
+                </Border>
+                <Border
+                    x:Name="FlagBadge"
+                    Visibility="Collapsed"
+                    Background="#CC0E7A0D"
+                    CornerRadius="4"
+                    Padding="5,2">
+                    <FontIcon Glyph="&#xE7C1;" FontSize="10" Foreground="White" />
+                </Border>
+            </StackPanel>
+
+            <!-- Bottom-Right Video Duration Pill -->
+            <Border
+                x:Name="VideoDurationBadge"
+                Visibility="Collapsed"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Bottom"
+                Margin="6"
+                Background="#CC000000"
+                CornerRadius="4"
+                Padding="6,2">
+                <StackPanel Orientation="Horizontal" Spacing="4">
+                    <FontIcon Glyph="&#xE768;" FontSize="9" Foreground="White" />
+                    <TextBlock x:Name="VideoDurationText" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                </StackPanel>
+            </Border>
+
+            <!-- Bottom-Left Star Rating Overlay -->
+            <Border
+                x:Name="RatingBadge"
+                Visibility="Collapsed"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Bottom"
+                Margin="6"
+                Background="#AA000000"
+                CornerRadius="4"
+                Padding="5,1">
+                <TextBlock x:Name="RatingText" FontSize="11" Foreground="#FFD700" />
+            </Border>
+        </Grid>
+    </Border>
+</UserControl>

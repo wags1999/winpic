@@ -1,0 +1,464 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="WinPic.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:WinPic.App.Controls"
+    Title="WinPic — Photo &amp; Video Gallery">
+
+    <Grid x:Name="RootGrid" KeyDown="OnRootKeyDown">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="44" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="28" />
+        </Grid.RowDefinitions>
+
+        <!-- Custom Fluent Titlebar -->
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="14,0" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <FontIcon Glyph="&#xE91B;" FontSize="18" Foreground="{ThemeResource SystemAccentColorLight1}" />
+                <TextBlock Text="WinPic" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center" />
+                <TextBlock Text="Photo &amp; Video Gallery" FontSize="12" Opacity="0.65" VerticalAlignment="Center" Margin="4,0,0,0" />
+            </StackPanel>
+
+            <!-- Instant FTS5 Search Box -->
+            <AutoSuggestBox
+                x:Name="SearchBox"
+                Grid.Column="1"
+                MaxWidth="420"
+                PlaceholderText="Search filenames, tags, captions, cameras... (Ctrl+F)"
+                QueryIcon="Find"
+                TextChanged="OnSearchTextChanged"
+                VerticalAlignment="Center" />
+        </Grid>
+
+        <!-- Command / Toolbar -->
+        <Grid
+            Grid.Row="1"
+            Padding="12,6"
+            Background="{ThemeResource LayerFillColorDefaultBrush}"
+            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+            BorderThickness="0,1,0,1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button Click="OnAddFolderClicked" Style="{ThemeResource AccentButtonStyle}">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE8F4;" FontSize="14" />
+                        <TextBlock Text="Add Folder" />
+                    </StackPanel>
+                </Button>
+
+                <Button Click="OnRescanClicked" ToolTipService.ToolTip="Rescan watched folders">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE72C;" FontSize="14" />
+                        <TextBlock Text="Refresh" />
+                    </StackPanel>
+                </Button>
+
+                <AppBarSeparator />
+
+                <TextBlock x:Name="HeaderTitleText" Text="All Media" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" Margin="4,0,8,0" />
+
+                <ComboBox x:Name="SortFieldCombo" Width="140" SelectedIndex="0" SelectionChanged="OnSortFieldChanged">
+                    <ComboBoxItem Content="Date Taken" Tag="DateTaken" />
+                    <ComboBoxItem Content="Date Modified" Tag="DateModified" />
+                    <ComboBoxItem Content="File Name" Tag="FileName" />
+                    <ComboBoxItem Content="File Size" Tag="FileSize" />
+                    <ComboBoxItem Content="Rating" Tag="Rating" />
+                    <ComboBoxItem Content="Dimensions" Tag="Dimensions" />
+                </ComboBox>
+
+                <Button x:Name="SortDirButton" Click="OnSortDirectionClicked" ToolTipService.ToolTip="Toggle Ascending / Descending">
+                    <FontIcon x:Name="SortDirIcon" Glyph="&#xE74B;" FontSize="13" />
+                </Button>
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <FontIcon Glyph="&#xE71E;" FontSize="12" Opacity="0.7" />
+                <Slider
+                    x:Name="TileSizeSlider"
+                    Width="120"
+                    Minimum="110"
+                    Maximum="340"
+                    Value="180"
+                    StepFrequency="10"
+                    ValueChanged="OnTileSizeChanged"
+                    ToolTipService.ToolTip="Thumbnail Size" />
+                <ToggleButton
+                    x:Name="InspectorToggle"
+                    IsChecked="True"
+                    Click="OnToggleInspectorClicked"
+                    ToolTipService.ToolTip="Toggle Info Inspector (I)">
+                    <FontIcon Glyph="&#xE946;" FontSize="14" />
+                </ToggleButton>
+            </StackPanel>
+        </Grid>
+
+        <!-- Three-Pane Main Workspace -->
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="230" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition x:Name="InspectorColumn" Width="300" />
+            </Grid.ColumnDefinitions>
+
+            <!-- LEFT NAVIGATION PANE (Fully Virtualized ListViews — no outer ScrollViewer) -->
+            <Grid
+                Grid.Column="0"
+                Background="{ThemeResource LayerFillColorAltBrush}"
+                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                BorderThickness="0,0,1,0"
+                Padding="8,10">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Spacing="2" Margin="0,0,0,10">
+                    <TextBlock Text="LIBRARY" FontSize="11" FontWeight="SemiBold" Opacity="0.6" Margin="8,0,0,4" />
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavAllMediaClicked">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <FontIcon Glyph="&#xE91B;" FontSize="14" />
+                            <TextBlock Text="All Media" />
+                        </StackPanel>
+                    </Button>
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavFavoritesClicked">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <FontIcon Glyph="&#xE734;" FontSize="14" />
+                            <TextBlock Text="Favorites (4+ ★)" />
+                        </StackPanel>
+                    </Button>
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavFlaggedClicked">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <FontIcon Glyph="&#xE7C1;" FontSize="14" />
+                            <TextBlock Text="Flagged Picks" />
+                        </StackPanel>
+                    </Button>
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavVideosClicked">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <FontIcon Glyph="&#xE714;" FontSize="14" />
+                            <TextBlock Text="Videos" />
+                        </StackPanel>
+                    </Button>
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavRawClicked">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <FontIcon Glyph="&#xE722;" FontSize="14" />
+                            <TextBlock Text="Camera RAW" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+
+                <!-- Folders Header & Virtualized ListView -->
+                <TextBlock Grid.Row="1" Text="FOLDERS" FontSize="11" FontWeight="SemiBold" Opacity="0.6" Margin="8,4,0,4" />
+                <ListView
+                    x:Name="FoldersListView"
+                    Grid.Row="2"
+                    SelectionMode="Single"
+                    ItemClick="OnFolderItemClicked"
+                    IsItemClickEnabled="True">
+                    <ListView.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Padding="2,4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Glyph="&#xE8B7;" FontSize="13" Margin="0,0,8,0" />
+                                <TextBlock Grid.Column="1" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Grid.Column="2" Text="{Binding ItemCount}" FontSize="11" Opacity="0.6" Margin="6,0,0,0" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+
+                <!-- Tags Header & Virtualized ListView -->
+                <TextBlock Grid.Row="3" Text="TAGS" FontSize="11" FontWeight="SemiBold" Opacity="0.6" Margin="8,10,0,4" />
+                <ListView
+                    x:Name="TagsListView"
+                    Grid.Row="4"
+                    MaxHeight="180"
+                    SelectionMode="Single"
+                    ItemClick="OnTagItemClicked"
+                    IsItemClickEnabled="True">
+                    <ListView.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Padding="2,4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Glyph="&#xE8EC;" FontSize="12" Margin="0,0,8,0" />
+                                <TextBlock Grid.Column="1" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Grid.Column="2" Text="{Binding Count}" FontSize="11" Opacity="0.6" Margin="6,0,0,0" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </Grid>
+
+            <!-- CENTER VIEWPORT: VIRTUALIZED GALLERY OR SINGLE VIEWER -->
+            <Grid Grid.Column="1">
+                <!-- Empty State -->
+                <StackPanel
+                    x:Name="EmptyStatePanel"
+                    Visibility="Visible"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Spacing="12">
+                    <FontIcon Glyph="&#xE91B;" FontSize="48" Opacity="0.4" />
+                    <TextBlock Text="Your WinPic Library is Empty" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                    <TextBlock Text="Add your Pictures or Videos folders — your files stay right where they are on disk." Opacity="0.7" HorizontalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,8,0,0">
+                        <Button Content="Add My Pictures" Style="{ThemeResource AccentButtonStyle}" Click="OnAddPicturesQuickClicked" />
+                        <Button Content="Choose Folder..." Click="OnAddFolderClicked" />
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Virtualized Gallery Grid -->
+                <ScrollViewer
+                    x:Name="GalleryScrollViewer"
+                    Visibility="Collapsed"
+                    Padding="10"
+                    VerticalScrollBarVisibility="Auto"
+                    HorizontalScrollBarVisibility="Disabled">
+                    <ItemsRepeater
+                        x:Name="GalleryRepeater"
+                        ElementPrepared="OnGalleryElementPrepared"
+                        ElementClearing="OnGalleryElementClearing">
+                        <ItemsRepeater.Layout>
+                            <UniformGridLayout
+                                x:Name="GalleryGridLayout"
+                                MinItemWidth="180"
+                                MinItemHeight="180"
+                                MinRowSpacing="4"
+                                MinColumnSpacing="4"
+                                ItemsStretch="Fill" />
+                        </ItemsRepeater.Layout>
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate>
+                                <controls:MediaTileControl />
+                            </DataTemplate>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
+                </ScrollViewer>
+
+                <!-- Single-Item Viewer (Photos + Hardware-Accelerated Video Player) -->
+                <Grid x:Name="ViewerPanel" Visibility="Collapsed" Background="#121212">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Viewer Top Bar -->
+                    <Grid Grid.Row="0" Padding="12,8" Background="#AA000000">
+                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <Button Click="OnBackToGalleryClicked">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE72B;" FontSize="13" />
+                                    <TextBlock Text="Back to Gallery (Esc)" />
+                                </StackPanel>
+                            </Button>
+                            <TextBlock x:Name="ViewerTitleText" Foreground="White" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                            <Button x:Name="ZoomOutBtn" Content="-" Click="OnViewerZoomOutClicked" ToolTipService.ToolTip="Zoom Out" />
+                            <Button x:Name="ZoomFitBtn" Content="Fit" Click="OnViewerZoomFitClicked" ToolTipService.ToolTip="Fit to Window" />
+                            <Button x:Name="Zoom100Btn" Content="100%" Click="OnViewerZoom100Clicked" ToolTipService.ToolTip="Actual Size" />
+                            <Button x:Name="ZoomInBtn" Content="+" Click="OnViewerZoomInClicked" ToolTipService.ToolTip="Zoom In" />
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Main Viewer Surface -->
+                    <Grid Grid.Row="1">
+                        <!-- Photo Zoom/Pan Canvas -->
+                        <ScrollViewer
+                            x:Name="PhotoZoomViewer"
+                            ZoomMode="Enabled"
+                            MinZoomFactor="0.5"
+                            MaxZoomFactor="12.0"
+                            HorizontalScrollBarVisibility="Auto"
+                            VerticalScrollBarVisibility="Auto"
+                            SizeChanged="OnPhotoZoomViewerSizeChanged">
+                            <Grid
+                                x:Name="PhotoViewportHost"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center">
+                                <Image
+                                    x:Name="ViewerPhotoImage"
+                                    Stretch="Uniform"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                            </Grid>
+                        </ScrollViewer>
+
+                        <!-- Hardware-Accelerated Video Player -->
+                        <MediaPlayerElement
+                            x:Name="ViewerVideoPlayer"
+                            Visibility="Collapsed"
+                            Stretch="Uniform"
+                            AreTransportControlsEnabled="True"
+                            AutoPlay="True">
+                            <MediaPlayerElement.TransportControls>
+                                <MediaTransportControls IsCompact="False" IsPlaybackRateButtonVisible="True" IsPlaybackRateEnabled="True" IsZoomButtonVisible="True" />
+                            </MediaPlayerElement.TransportControls>
+                        </MediaPlayerElement>
+
+                        <!-- Left / Right Overlay Navigation Arrows -->
+                        <Button
+                            HorizontalAlignment="Left"
+                            VerticalAlignment="Center"
+                            Margin="14"
+                            Padding="10,20"
+                            Background="#88000000"
+                            Foreground="White"
+                            Click="OnPrevItemClicked"
+                            ToolTipService.ToolTip="Previous (Left Arrow)">
+                            <FontIcon Glyph="&#xE76B;" FontSize="18" />
+                        </Button>
+                        <Button
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            Margin="14"
+                            Padding="10,20"
+                            Background="#88000000"
+                            Foreground="White"
+                            Click="OnNextItemClicked"
+                            ToolTipService.ToolTip="Next (Right Arrow)">
+                            <FontIcon Glyph="&#xE76C;" FontSize="18" />
+                        </Button>
+                    </Grid>
+
+                    <!-- Video Frame-Stepping Bar (visible only for videos) -->
+                    <StackPanel
+                        x:Name="VideoToolsBar"
+                        Grid.Row="2"
+                        Visibility="Collapsed"
+                        Orientation="Horizontal"
+                        HorizontalAlignment="Center"
+                        Spacing="10"
+                        Padding="8"
+                        Background="#CC000000">
+                        <Button Content="◀ Frame (,)" Click="OnVideoStepBackClicked" />
+                        <Button Content="Frame (.) ▶" Click="OnVideoStepForwardClicked" />
+                        <TextBlock x:Name="VideoTechBadge" Foreground="#CCCCCC" FontSize="12" VerticalAlignment="Center" Margin="8,0,0,0" />
+                    </StackPanel>
+                </Grid>
+            </Grid>
+
+            <!-- RIGHT COLLAPSIBLE INSPECTOR PANE -->
+            <ScrollViewer
+                x:Name="InspectorPane"
+                Grid.Column="2"
+                Background="{ThemeResource LayerFillColorAltBrush}"
+                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                BorderThickness="1,0,0,0"
+                Padding="14">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="INSPECTOR" FontSize="11" FontWeight="SemiBold" Opacity="0.6" />
+
+                    <TextBlock x:Name="InspectorEmptyText" Text="Select a photo or video to view metadata, rate, flag, or tag it." TextWrapping="Wrap" Opacity="0.65" />
+
+                    <StackPanel x:Name="InspectorContent" Visibility="Collapsed" Spacing="12">
+                        <StackPanel Spacing="2">
+                            <TextBlock x:Name="InspectorFileName" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" />
+                            <TextBlock x:Name="InspectorSubline" FontSize="12" Opacity="0.7" />
+                        </StackPanel>
+
+                        <!-- Star Rating & Flag -->
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="Rating &amp; Flag" FontSize="12" FontWeight="SemiBold" />
+                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                <Button Content="★1" Padding="6,4" Tag="1" Click="OnRateButtonClicked" />
+                                <Button Content="★2" Padding="6,4" Tag="2" Click="OnRateButtonClicked" />
+                                <Button Content="★3" Padding="6,4" Tag="3" Click="OnRateButtonClicked" />
+                                <Button Content="★4" Padding="6,4" Tag="4" Click="OnRateButtonClicked" />
+                                <Button Content="★5" Padding="6,4" Tag="5" Click="OnRateButtonClicked" />
+                                <Button Content="✕" Padding="6,4" Tag="0" Click="OnRateButtonClicked" ToolTipService.ToolTip="Clear rating" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <Button Content="Pick (P)" Click="OnFlagPickClicked" />
+                                <Button Content="Reject (X)" Click="OnFlagRejectClicked" />
+                                <Button Content="Clear (U)" Click="OnFlagClearClicked" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- Caption -->
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Caption" FontSize="12" FontWeight="SemiBold" />
+                            <TextBox x:Name="CaptionTextBox" PlaceholderText="Add a caption..." AcceptsReturn="False" LostFocus="OnCaptionLostFocus" />
+                        </StackPanel>
+
+                        <!-- Tags -->
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="Tags" FontSize="12" FontWeight="SemiBold" />
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <TextBox x:Name="NewTagTextBox" Width="180" PlaceholderText="Add tag..." KeyDown="OnNewTagKeyDown" />
+                                <Button Content="Add" Click="OnAddTagClicked" />
+                            </StackPanel>
+                            <ItemsControl x:Name="SelectedTagsList">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Orientation="Vertical" Spacing="4" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="4" Padding="8,4">
+                                            <Grid>
+                                                <TextBlock Text="{Binding}" VerticalAlignment="Center" />
+                                                <Button Content="✕" HorizontalAlignment="Right" Padding="4,1" FontSize="10" Background="Transparent" BorderThickness="0" Click="OnRemoveTagClicked" Tag="{Binding}" />
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+
+                        <!-- Technical Metadata -->
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Details" FontSize="12" FontWeight="SemiBold" />
+                            <TextBlock x:Name="InspectorDateTaken" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+                            <TextBlock x:Name="InspectorCamera" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+                            <TextBlock x:Name="InspectorExposure" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+                            <TextBlock x:Name="InspectorVideoInfo" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+                            <TextBlock x:Name="InspectorLocation" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+                            <TextBlock x:Name="InspectorPath" FontSize="11" Opacity="0.6" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Status Bar -->
+        <Grid
+            Grid.Row="3"
+            Padding="12,0"
+            Background="{ThemeResource LayerFillColorDefaultBrush}"
+            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+            BorderThickness="0,1,0,0">
+            <TextBlock x:Name="StatusBarText" Text="Initializing..." FontSize="11" Opacity="0.8" VerticalAlignment="Center" />
+            <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <ProgressRing x:Name="IndexingRing" Width="14" Height="14" IsActive="False" Visibility="Collapsed" />
+                <TextBlock x:Name="IndexingStatusText" Text="Idle" FontSize="11" Opacity="0.75" VerticalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>
