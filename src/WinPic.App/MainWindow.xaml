@@ -102,6 +102,20 @@
 
                 <TextBlock x:Name="HeaderTitleText" Text="All Media" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0,6,0" />
 
+                <DropDownButton x:Name="ViewModeDropDown" ToolTipService.ToolTip="Change gallery view (Thumbnails, Details, etc.)">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE8A9;" FontSize="13" />
+                        <TextBlock x:Name="ViewModeButtonLabel" Text="View: Thumbnails" />
+                    </StackPanel>
+                </DropDownButton>
+
+                <DropDownButton x:Name="GroupByDropDown" ToolTipService.ToolTip="Group photos &amp; videos (Windows Photo Gallery style)">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xF168;" FontSize="13" />
+                        <TextBlock x:Name="GroupByButtonLabel" Text="Group by: Auto" />
+                    </StackPanel>
+                </DropDownButton>
+
                 <ComboBox x:Name="SortFieldCombo" Width="135" SelectedIndex="0" SelectionChanged="OnSortFieldChanged">
                     <ComboBoxItem Content="Date Taken" Tag="DateTaken" />
                     <ComboBoxItem Content="Date Modified" Tag="DateModified" />
@@ -322,32 +336,53 @@
                     </StackPanel>
                 </StackPanel>
 
-                <!-- Virtualized Gallery Grid -->
+                <!-- Virtualized Gallery Grid (Flat OR WPG Collapsible Groups) -->
                 <ScrollViewer
                     x:Name="GalleryScrollViewer"
                     Visibility="Collapsed"
-                    Padding="10"
+                    Padding="14,10"
+                    Background="Transparent"
+                    RightTapped="OnGalleryRightTapped"
                     VerticalScrollBarVisibility="Auto"
                     HorizontalScrollBarVisibility="Disabled">
-                    <ItemsRepeater
-                        x:Name="GalleryRepeater"
-                        ElementPrepared="OnGalleryElementPrepared"
-                        ElementClearing="OnGalleryElementClearing">
-                        <ItemsRepeater.Layout>
-                            <UniformGridLayout
-                                x:Name="GalleryGridLayout"
-                                MinItemWidth="180"
-                                MinItemHeight="180"
-                                MinRowSpacing="4"
-                                MinColumnSpacing="4"
-                                ItemsStretch="Fill" />
-                        </ItemsRepeater.Layout>
-                        <ItemsRepeater.ItemTemplate>
-                            <DataTemplate>
-                                <controls:MediaTileControl />
-                            </DataTemplate>
-                        </ItemsRepeater.ItemTemplate>
-                    </ItemsRepeater>
+                    <Grid>
+                        <!-- Flat ungrouped virtualized grid (Group by: None) -->
+                        <ItemsRepeater
+                            x:Name="GalleryRepeater"
+                            ElementPrepared="OnGalleryElementPrepared"
+                            ElementClearing="OnGalleryElementClearing">
+                            <ItemsRepeater.Layout>
+                                <UniformGridLayout
+                                    x:Name="GalleryGridLayout"
+                                    MinItemWidth="180"
+                                    MinItemHeight="180"
+                                    MinRowSpacing="4"
+                                    MinColumnSpacing="4"
+                                    ItemsStretch="Fill" />
+                            </ItemsRepeater.Layout>
+                            <ItemsRepeater.ItemTemplate>
+                                <DataTemplate>
+                                    <controls:MediaTileControl />
+                                </DataTemplate>
+                            </ItemsRepeater.ItemTemplate>
+                        </ItemsRepeater>
+
+                        <!-- Grouped virtualized grid (WPG collapsible headers + nested virtualized ItemsRepeaters) -->
+                        <ItemsRepeater
+                            x:Name="GroupedGalleryRepeater"
+                            Visibility="Collapsed"
+                            ElementPrepared="OnGroupSectionPrepared"
+                            ElementClearing="OnGroupSectionClearing">
+                            <ItemsRepeater.Layout>
+                                <StackLayout Spacing="16" />
+                            </ItemsRepeater.Layout>
+                            <ItemsRepeater.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Spacing="6" />
+                                </DataTemplate>
+                            </ItemsRepeater.ItemTemplate>
+                        </ItemsRepeater>
+                    </Grid>
                 </ScrollViewer>
 
                 <!-- Single-Item Viewer (Photos + Hardware-Accelerated Video Player) -->

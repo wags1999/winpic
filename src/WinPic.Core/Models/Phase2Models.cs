@@ -62,6 +62,21 @@ public sealed class AppSettings
     public bool EnableOllamaVlm { get; set; }
     public string OllamaEndpoint { get; set; } = "http://localhost:11434";
     public string OllamaModel { get; set; } = "gemma3:4b";
+
+    // Gallery View Grouping & View Mode Preferences (Windows Photo Gallery style)
+    public MediaGroupBy GalleryGroupBy { get; set; } = MediaGroupBy.Auto;
+    public SortDirection GalleryGroupDirection { get; set; } = SortDirection.Descending;
+    public GalleryViewMode GalleryViewMode { get; set; } = GalleryViewMode.Thumbnails;
+}
+
+public sealed class MediaGroupBucket
+{
+    public required string Key { get; init; }
+    public required string Title { get; init; }
+    public string? Subtitle { get; init; }
+    public required MediaIndexSlot[] Slots { get; init; }
+    public int Count => Slots.Length;
+    public bool IsExpanded { get; set; } = true;
 }
 
 public sealed record MetadataSyncStatus(int PendingCount, bool IsSyncing, string? LastMessage = null);

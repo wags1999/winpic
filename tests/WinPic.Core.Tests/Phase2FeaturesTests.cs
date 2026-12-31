@@ -328,6 +328,105 @@ public sealed class Phase2FeaturesTests : IDisposable
         Assert.Equal("Travel/Hawaii, People/Family, ", completed);
     }
 
+    [Fact]
+    public async Task GalleryGroupBy_SupportsWpgGroupingModes_AndSortOrder()
+    {
+        await _repo.InitializeAsync();
+        var dirA = Path.Combine(_tempDir, "BeachTrip");
+        var dirB = Path.Combine(_tempDir, "HomeVideos");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        var folderA = await _repo.AddOrUpdateWatchedFolderAsync(dirA);
+        var folderB = await _repo.AddOrUpdateWatchedFolderAsync(dirB);
+
+        var may2026 = new DateTimeOffset(2026, 5, 14, 15, 0, 0, TimeSpan.Zero);
+        var apr2026 = new DateTimeOffset(2026, 4, 2, 9, 0, 0, TimeSpan.Zero);
+        var stubs = new[]
+        {
+            new DiscoveredFileStub(folderA.FolderId, dirA, "IMG_1.jpg", ".jpg", MediaType.Photo, 2_500_000, may2026.Ticks, 1),
+            new DiscoveredFileStub(folderA.FolderId, dirA, "IMG_2.heic", ".heic", MediaType.Photo, 6_000_000, apr2026.Ticks, 2),
+            new DiscoveredFileStub(folderB.FolderId, dirB, "VID_1.mp4", ".mp4", MediaType.Video, 30_000_000, apr2026.AddHours(2).Ticks, 3)
+        };
+        var inserted = await _repo.BulkUpsertFileStubsAsync(stubs);
+        var id1 = inserted[0].MediaId;
+        var id2 = inserted[1].MediaId;
+        var id3 = inserted[2].MediaId;
+
+        await _repo.BulkUpdateMetadataAsync([
+            (id1, new ExtractedMetadata { DateTakenUtcTicks = may2026.Ticks, Width = 4000, Height = 3000, CameraMakeModel = "Apple iPhone 16 Pro" }),
+            (id2, new ExtractedMetadata { DateTakenUtcTicks = apr2026.Ticks, Width = 3000, Height = 4000, CameraMakeModel = "Canon EOS R5" }),
+            (id3, new ExtractedMetadata { DateTakenUtcTicks = apr2026.AddHours(2).Ticks, Width = 1920, Height = 1080 })
+        ]);
+
+        await _repo.SetRatingAsync([id1], 5);
+        await _repo.AddTagAsync([id1], "Travel/Beach");
+        await _repo.AddTagAsync([id1, id2], "People/Emma");
+        await _repo.SetLocationAsync([id1], "Maui, HI", 20.7984, -156.3319);
+
+        var q = new MediaQuery();
+
+        // MonthTaken descending -> May 2026 (1), April 2026 (2)
+        var byMonthDesc = await _repo.QueryGroupedSlotsAsync(q, MediaGroupBy.MonthTaken, SortDirection.Descending);
+        Assert.Equal(2, byMonthDesc.Count);
+        Assert.Equal("2026-05", byMonthDesc[0].Key);
+        Assert.Equal(1, byMonthDesc[0].Count);
+        Assert.Equal("2026-04", byMonthDesc[1].Key);
+        Assert.Equal(2, byMonthDesc[1].Count);
+
+        // MonthTaken ascending -> April 2026 first
+        var byMonthAsc = await _repo.QueryGroupedSlotsAsync(q, MediaGroupBy.MonthTaken, SortDirection.Ascending);
+        Assert.Equal("2026-04", byMonthAsc[0].Key);
+
+        // Orientation -> Landscape (id1, id3) & Portrait (id2)
+        var byOrient = await _repo.QueryGroupedSlotsAsync(q, MediaGroupBy.Orientation, SortDirection.Descending);
+        Assert.Equal(2, byOrient.Count);
+        Assert.Contains(byOrient, g => g.Title == "Landscape" && g.Count == 2);
+        Assert.Contains(byOrient, g => g.Title == "Portrait" && g.Count == 1);
+
+        // FileSize -> Huge (30 MB), Large (6 MB), Medium (2.5 MB)
+        var bySize = await _repo.QueryGroupedSlotsAsync(q, MediaGroupBy.FileSize, SortDirection.Descending);
+        Assert.Equal(3, bySize.Count);
+        Assert.StartsWith("Huge", bySize[0].Title);
+
+        // Folder -> BeachTrip (2), HomeVideos (1)
+        var byFolder = await _repo.QueryGroupedSlotsAsync(q, MediaGroupBy.Folder, SortDirection.Ascending);
+        Assert.Equal(2, byFolder.Count);
+        Assert.Equal("BeachTrip", byFolder[0].Title);
+        Assert.Equal(2, byFolder[0].Count);
+
+        // Camera -> Apple iPhone 16 Pro, Canon EOS R5, Unknown Camera
+        var byCam = await _repo.QueryGroupedSlotsAsync(q, MediaGroupBy.Camera, SortDirection.Descending);
+        Assert.Equal(3, byCam.Count);
+        Assert.Contains(byCam, g => g.Title == "Apple iPhone 16 Pro");
+        Assert.Contains(byCam, g => g.Title == "Unknown Camera");
+
+        // People -> Emma (2), No People Tagged (1)
+        var byPeople = await _repo.QueryGroupedSlotsAsync(q, MediaGroupBy.People, SortDirection.Descending);
+        Assert.Equal(2, byPeople.Count);
+        Assert.Contains(byPeople, g => g.Title == "Emma" && g.Count == 2);
+        Assert.Contains(byPeople, g => g.Title == "No People Tagged" && g.Count == 1);
+
+        // Geotag -> Maui, HI (1), No Geotag (2)
+        var byGeo = await _repo.QueryGroupedSlotsAsync(q, MediaGroupBy.Geotag, SortDirection.Descending);
+        Assert.Equal(2, byGeo.Count);
+        Assert.Contains(byGeo, g => g.Title == "Maui, HI" && g.Count == 1);
+
+        // Settings persistence for GalleryViewMode & GalleryGroupBy
+        var settingsPath = Path.Combine(_tempDir, "view_settings.json");
+        var settingsSvc = new JsonSettingsService(settingsPath);
+        await settingsSvc.SaveAsync(new AppSettings
+        {
+            GalleryGroupBy = MediaGroupBy.MonthTaken,
+            GalleryGroupDirection = SortDirection.Ascending,
+            GalleryViewMode = GalleryViewMode.Details
+        });
+        var reloaded = new JsonSettingsService(settingsPath);
+        await reloaded.LoadAsync();
+        Assert.Equal(MediaGroupBy.MonthTaken, reloaded.Current.GalleryGroupBy);
+        Assert.Equal(SortDirection.Ascending, reloaded.Current.GalleryGroupDirection);
+        Assert.Equal(GalleryViewMode.Details, reloaded.Current.GalleryViewMode);
+    }
+
     private static void CreateTinyJpeg(string path)
     {
         using var bmp = new SKBitmap(64, 48, SKColorType.Bgra8888, SKAlphaType.Premul);

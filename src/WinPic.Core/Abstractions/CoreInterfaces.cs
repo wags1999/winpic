@@ -33,6 +33,11 @@ public interface ICatalogRepository
 
     // Queries
     Task<MediaIndexSlot[]> QueryIndexSlotsAsync(MediaQuery query, CancellationToken ct = default);
+    Task<IReadOnlyList<MediaGroupBucket>> QueryGroupedSlotsAsync(
+        MediaQuery query,
+        MediaGroupBy groupBy,
+        SortDirection groupDirection,
+        CancellationToken ct = default);
     Task<MediaItem?> GetMediaByIdAsync(int mediaId, CancellationToken ct = default);
     Task<IReadOnlyDictionary<int, MediaItem>> GetMediaBatchByIdsAsync(IReadOnlyList<int> mediaIds, CancellationToken ct = default);
     Task<LibraryStats> GetLibraryStatsAsync(CancellationToken ct = default);

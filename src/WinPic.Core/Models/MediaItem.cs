@@ -112,7 +112,7 @@ public sealed class MediaQuery
     public IReadOnlyList<string>? ExcludedTags { get; init; }
     public MediaSortField SortField { get; init; } = MediaSortField.DateTaken;
     public SortDirection SortDirection { get; init; } = SortDirection.Descending;
-    public MediaGroupBy GroupBy { get; init; } = MediaGroupBy.Month;
+    public MediaGroupBy GroupBy { get; init; } = MediaGroupBy.Auto;
 }
 
 public sealed record LibraryStats(

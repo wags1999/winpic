@@ -4,6 +4,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using WinPic.App.Collections;
 using WinPic.Core.Abstractions;
+using WinPic.Core.Caching;
 using WinPic.Core.Models;
 using WinPic.Core.Services;
 using WinPic.Imaging;
@@ -52,6 +53,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private readonly ConcurrentDictionary<int, string> _folderPathCache = new();
     private readonly ConcurrentDictionary<int, string> _mediaPathCache = new();
+    private readonly BoundedLruCache<int, MediaItem> _mediaDetailsCache = new(4000);
     private readonly HashSet<int> _selectedMediaIds = new();
     private int _selectionAnchorIndex = -1;
 
@@ -62,8 +64,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public ISettingsService SettingsService => _settings;
 
     public VirtualMediaSlotCollection Slots { get; } = new();
+    public IReadOnlyList<MediaGroupBucket> Groups { get; private set; } = [];
     public IReadOnlyList<FolderNode> WatchedFolders { get; private set; } = [];
     public IReadOnlyList<TagNode> TagHierarchy { get; private set; } = [];
+
+    private readonly HashSet<string> _collapsedGroupKeys = new(StringComparer.OrdinalIgnoreCase);
 
     // Multi-facet active tag filters (AND / OR / NOT)
     public List<string> IncludedTagFilters { get; } = [];
@@ -74,6 +79,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public event EventHandler? SidebarUpdated;
     public event EventHandler? SelectionChanged;
     public event EventHandler? FiltersChanged;
+    public event EventHandler? GroupOptionsChanged;
+    public event EventHandler? ViewModeChanged;
+    public event EventHandler<MediaItem>? MediaDetailsUpdated;
 
     private bool _isViewerMode;
     public bool IsViewerMode { get => _isViewerMode; set => SetProperty(ref _isViewerMode, value); }
@@ -104,6 +112,111 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         get => _sortDirection;
         set { if (SetProperty(ref _sortDirection, value) && _initialized) _ = ExecuteQueryAsync(); }
     }
+
+    private MediaGroupBy _groupBy = MediaGroupBy.Auto;
+    public MediaGroupBy GroupBy
+    {
+        get => _groupBy;
+        set
+        {
+            if (SetProperty(ref _groupBy, value))
+            {
+                _collapsedGroupKeys.Clear();
+                OnPropertyChanged(nameof(IsGroupedMode));
+                GroupOptionsChanged?.Invoke(this, EventArgs.Empty);
+                if (_initialized)
+                {
+                    _ = PersistGroupSettingsAndQueryAsync();
+                }
+            }
+        }
+    }
+
+    private SortDirection _groupDirection = SortDirection.Descending;
+    public SortDirection GroupDirection
+    {
+        get => _groupDirection;
+        set
+        {
+            if (SetProperty(ref _groupDirection, value))
+            {
+                GroupOptionsChanged?.Invoke(this, EventArgs.Empty);
+                if (_initialized)
+                {
+                    _ = PersistGroupSettingsAndQueryAsync();
+                }
+            }
+        }
+    }
+
+    public bool IsGroupedMode => _groupBy != MediaGroupBy.None;
+
+    private GalleryViewMode _viewMode = GalleryViewMode.Thumbnails;
+    public GalleryViewMode ViewMode
+    {
+        get => _viewMode;
+        set
+        {
+            if (SetProperty(ref _viewMode, value))
+            {
+                ViewModeChanged?.Invoke(this, EventArgs.Empty);
+                if (_initialized)
+                {
+                    _ = PersistViewModeSettingAsync();
+                }
+            }
+        }
+    }
+
+    public static string GetViewModeDisplayName(GalleryViewMode mode) => mode switch
+    {
+        GalleryViewMode.Thumbnails => "Thumbnails",
+        GalleryViewMode.ThumbnailsWithDateTaken => "Thumbnails with date taken",
+        GalleryViewMode.ThumbnailsWithDateModified => "Thumbnails with date modified",
+        GalleryViewMode.ThumbnailsWithFileSize => "Thumbnails with file size",
+        GalleryViewMode.ThumbnailsWithImageSize => "Thumbnails with image size",
+        GalleryViewMode.ThumbnailsWithRating => "Thumbnails with rating",
+        GalleryViewMode.ThumbnailsWithCaption => "Thumbnails with caption",
+        GalleryViewMode.ThumbnailsWithFileName => "Thumbnails with file name",
+        GalleryViewMode.Details => "Details",
+        _ => "Thumbnails"
+    };
+
+    public static string GetViewModeShortLabel(GalleryViewMode mode) => mode switch
+    {
+        GalleryViewMode.Thumbnails => "Thumbnails",
+        GalleryViewMode.ThumbnailsWithDateTaken => "Date taken",
+        GalleryViewMode.ThumbnailsWithDateModified => "Date modified",
+        GalleryViewMode.ThumbnailsWithFileSize => "File size",
+        GalleryViewMode.ThumbnailsWithImageSize => "Image size",
+        GalleryViewMode.ThumbnailsWithRating => "Rating",
+        GalleryViewMode.ThumbnailsWithCaption => "Caption",
+        GalleryViewMode.ThumbnailsWithFileName => "File name",
+        GalleryViewMode.Details => "Details",
+        _ => "Thumbnails"
+    };
+
+    public static string GetGroupByDisplayName(MediaGroupBy groupBy) => groupBy switch
+    {
+        MediaGroupBy.Auto => "Auto",
+        MediaGroupBy.DateTaken => "Date taken",
+        MediaGroupBy.MonthTaken => "Month taken",
+        MediaGroupBy.YearTaken => "Year taken",
+        MediaGroupBy.TimeTaken => "Time taken",
+        MediaGroupBy.FileSize => "File size",
+        MediaGroupBy.ImageSize => "Image size",
+        MediaGroupBy.Orientation => "Orientation",
+        MediaGroupBy.FileType => "File type",
+        MediaGroupBy.MediaType => "Media type",
+        MediaGroupBy.Rating => "Rating",
+        MediaGroupBy.Flag => "Flag",
+        MediaGroupBy.Folder => "Folder",
+        MediaGroupBy.Tag => "Tag",
+        MediaGroupBy.People => "People",
+        MediaGroupBy.Geotag => "Geotag",
+        MediaGroupBy.Camera => "Camera",
+        _ => "None"
+    };
 
     // Multi-Facet Filter Ribbon State
     private MediaType? _facetMediaType;
@@ -283,9 +396,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public async Task InitializeAsync()
     {
         await _settings.LoadAsync().ConfigureAwait(false);
+        _groupBy = _settings.Current.GalleryGroupBy;
+        _groupDirection = _settings.Current.GalleryGroupDirection;
+        _viewMode = _settings.Current.GalleryViewMode;
         await _catalog.InitializeAsync().ConfigureAwait(false);
         await _thumbCache.InitializeAsync().ConfigureAwait(false);
         _initialized = true;
+        PostOnUi(() =>
+        {
+            OnPropertyChanged(nameof(GroupBy));
+            OnPropertyChanged(nameof(GroupDirection));
+            OnPropertyChanged(nameof(IsGroupedMode));
+            OnPropertyChanged(nameof(ViewMode));
+            GroupOptionsChanged?.Invoke(this, EventArgs.Empty);
+            ViewModeChanged?.Invoke(this, EventArgs.Empty);
+        });
 
         await RefreshSidebarAsync().ConfigureAwait(false);
         await ExecuteQueryAsync().ConfigureAwait(false);
@@ -499,7 +624,33 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 SortDirection = SortDirection
             };
 
-            var slots = await _catalog.QueryIndexSlotsAsync(query, ct).ConfigureAwait(false);
+            MediaIndexSlot[] slots;
+            IReadOnlyList<MediaGroupBucket> groups;
+
+            if (GroupBy == MediaGroupBy.None)
+            {
+                slots = await _catalog.QueryIndexSlotsAsync(query, ct).ConfigureAwait(false);
+                groups = [];
+            }
+            else
+            {
+                groups = await _catalog.QueryGroupedSlotsAsync(query, GroupBy, GroupDirection, ct).ConfigureAwait(false);
+                var seen = new HashSet<int>();
+                var flat = new List<MediaIndexSlot>(groups.Sum(g => g.Count));
+                foreach (var g in groups)
+                {
+                    g.IsExpanded = !_collapsedGroupKeys.Contains(g.Key);
+                    foreach (var s in g.Slots)
+                    {
+                        if (seen.Add(s.MediaId))
+                        {
+                            flat.Add(s);
+                        }
+                    }
+                }
+                slots = [.. flat];
+            }
+
             var stats = await _catalog.GetLibraryStatsAsync(ct).ConfigureAwait(false);
             sw.Stop();
 
@@ -511,9 +662,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
                 Stats = stats;
                 IsEmptyLibrary = stats.TotalItems == 0;
+                Groups = groups;
                 Slots.ReplaceAll(slots);
                 var selNote = SelectedCount > 1 ? $" · {SelectedCount:N0} selected" : string.Empty;
-                StatusText = $"{slots.Length:N0} items shown ({stats.TotalItems:N0} total · {stats.VideoCount:N0} videos){selNote} · Query {sw.ElapsedMilliseconds} ms";
+                var groupNote = groups.Count > 0 ? $" in {groups.Count:N0} {(groups.Count == 1 ? "group" : "groups")}" : string.Empty;
+                StatusText = $"{slots.Length:N0} items shown{groupNote} ({stats.TotalItems:N0} total · {stats.VideoCount:N0} videos){selNote} · Query {sw.ElapsedMilliseconds} ms";
                 SlotsReloaded?.Invoke(this, EventArgs.Empty);
 
                 if (SelectedMediaId > 0)
@@ -625,6 +778,146 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private async Task PersistViewModeSettingAsync()
+    {
+        try
+        {
+            var cur = _settings.Current;
+            cur.GalleryViewMode = _viewMode;
+            await _settings.SaveAsync(cur).ConfigureAwait(false);
+        }
+        catch { }
+    }
+
+    private async Task PersistGroupSettingsAndQueryAsync()
+    {
+        try
+        {
+            var cur = _settings.Current;
+            cur.GalleryGroupBy = _groupBy;
+            cur.GalleryGroupDirection = _groupDirection;
+            await _settings.SaveAsync(cur).ConfigureAwait(false);
+        }
+        catch { }
+
+        await ExecuteQueryAsync().ConfigureAwait(false);
+    }
+
+    public void SetGroupExpanded(MediaGroupBucket group, bool expanded)
+    {
+        group.IsExpanded = expanded;
+        if (expanded) _collapsedGroupKeys.Remove(group.Key);
+        else _collapsedGroupKeys.Add(group.Key);
+    }
+
+    public void SetAllGroupsExpanded(bool expanded)
+    {
+        _collapsedGroupKeys.Clear();
+        foreach (var g in Groups)
+        {
+            g.IsExpanded = expanded;
+            if (!expanded) _collapsedGroupKeys.Add(g.Key);
+        }
+        SlotsReloaded?.Invoke(this, EventArgs.Empty);
+    }
+
+    public async Task SelectGroupItemsAsync(MediaGroupBucket group, bool additive = false)
+    {
+        if (group.Slots.Length == 0) return;
+
+        if (!additive) _selectedMediaIds.Clear();
+        foreach (var s in group.Slots)
+        {
+            _selectedMediaIds.Add(s.MediaId);
+        }
+
+        var focusId = group.Slots[0].MediaId;
+        var item = await _catalog.GetMediaByIdAsync(focusId).ConfigureAwait(false);
+
+        await RunOnUiAsync(() =>
+        {
+            SelectedMediaId = focusId;
+            SelectedIndex = Slots.IndexOfMediaId(focusId);
+            _selectionAnchorIndex = SelectedIndex;
+            SelectedCount = _selectedMediaIds.Count;
+            SelectedMedia = item;
+            SelectionChanged?.Invoke(this, EventArgs.Empty);
+        }).ConfigureAwait(false);
+    }
+
+    public async Task MoveSelectionVerticallyInGroupsAsync(int rowDelta, int columnsPerRow, bool shiftPressed = false)
+    {
+        if (!IsGroupedMode || Groups.Count == 0 || columnsPerRow <= 0)
+        {
+            await MoveSelectionByOffsetAsync(rowDelta * Math.Max(1, columnsPerRow), shiftPressed);
+            return;
+        }
+
+        // Locate current selection inside expanded groups
+        var expanded = Groups.Where(g => g.IsExpanded && g.Slots.Length > 0).ToList();
+        if (expanded.Count == 0) return;
+
+        int gIdx = -1, itemIdx = -1;
+        if (SelectedMediaId > 0)
+        {
+            for (var gi = 0; gi < expanded.Count; gi++)
+            {
+                var slots = expanded[gi].Slots;
+                for (var ii = 0; ii < slots.Length; ii++)
+                {
+                    if (slots[ii].MediaId == SelectedMediaId)
+                    {
+                        gIdx = gi;
+                        itemIdx = ii;
+                        break;
+                    }
+                }
+                if (gIdx >= 0) break;
+            }
+        }
+
+        if (gIdx < 0)
+        {
+            var first = rowDelta >= 0 ? expanded[0].Slots[0] : expanded[^1].Slots[^1];
+            await SelectMediaAsync(first.MediaId, ctrlPressed: false, shiftPressed: shiftPressed);
+            return;
+        }
+
+        var curSlots = expanded[gIdx].Slots;
+        var curCol = itemIdx % columnsPerRow;
+        var nextIdxInGroup = itemIdx + rowDelta * columnsPerRow;
+
+        if (nextIdxInGroup >= 0 && nextIdxInGroup < curSlots.Length)
+        {
+            await SelectMediaAsync(curSlots[nextIdxInGroup].MediaId, ctrlPressed: false, shiftPressed: shiftPressed);
+            return;
+        }
+
+        if (rowDelta > 0)
+        {
+            // Step down into the first row of the next expanded group at the same column (clamped)
+            if (gIdx + 1 < expanded.Count)
+            {
+                var nextSlots = expanded[gIdx + 1].Slots;
+                var target = Math.Min(curCol, nextSlots.Length - 1);
+                await SelectMediaAsync(nextSlots[target].MediaId, ctrlPressed: false, shiftPressed: shiftPressed);
+            }
+            else if (itemIdx < curSlots.Length - 1)
+            {
+                // Clamp to last item in final partial row
+                await SelectMediaAsync(curSlots[^1].MediaId, ctrlPressed: false, shiftPressed: shiftPressed);
+            }
+        }
+        else if (rowDelta < 0 && gIdx > 0)
+        {
+            // Step up into the last row of the previous expanded group at the same column (clamped)
+            var prevSlots = expanded[gIdx - 1].Slots;
+            var lastRowStart = ((prevSlots.Length - 1) / columnsPerRow) * columnsPerRow;
+            var target = Math.Min(lastRowStart + curCol, prevSlots.Length - 1);
+            await SelectMediaAsync(prevSlots[target].MediaId, ctrlPressed: false, shiftPressed: shiftPressed);
+        }
+    }
+
     public async Task SelectAllVisibleAsync()
     {
         _selectedMediaIds.Clear();
@@ -651,13 +944,69 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_mediaPathCache.TryGetValue(mediaId, out var cached)) return cached;
 
+        var item = await ResolveMediaItemAsync(mediaId).ConfigureAwait(false);
+        return item?.FilePath;
+    }
+
+    public async Task<MediaItem?> ResolveMediaItemAsync(int mediaId)
+    {
+        if (_mediaDetailsCache.TryGet(mediaId, out var cached)) return cached;
+
         var item = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
         if (item is not null)
         {
             _mediaPathCache[mediaId] = item.FilePath;
-            return item.FilePath;
+            _mediaDetailsCache.Set(mediaId, item, 1);
         }
-        return null;
+        return item;
+    }
+
+    public async Task SetSingleItemRatingAsync(int mediaId, byte rating)
+    {
+        if (mediaId <= 0) return;
+        await _catalog.SetRatingAsync(new[] { mediaId }, rating).ConfigureAwait(false);
+        _metadataSync.NotifyMetadataDirty();
+
+        var refreshed = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
+        if (refreshed is not null)
+        {
+            _mediaDetailsCache.Set(mediaId, refreshed, 1);
+            await RunOnUiAsync(() =>
+            {
+                if (SelectedMediaId == mediaId)
+                {
+                    SelectedMedia = refreshed;
+                }
+                MediaDetailsUpdated?.Invoke(this, refreshed);
+            }).ConfigureAwait(false);
+        }
+
+        if (GroupBy == MediaGroupBy.Rating || SortField == MediaSortField.Rating || FacetMinRating.HasValue || FacetOnlyUnrated)
+        {
+            await ExecuteQueryAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task SetSingleItemCaptionAsync(int mediaId, string caption)
+    {
+        if (mediaId <= 0) return;
+        await _catalog.SetCaptionAsync(mediaId, caption).ConfigureAwait(false);
+        _metadataSync.NotifyMetadataDirty();
+
+        var refreshed = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
+        if (refreshed is not null)
+        {
+            _mediaDetailsCache.Set(mediaId, refreshed, 1);
+            await RunOnUiAsync(() =>
+            {
+                if (SelectedMediaId == mediaId)
+                {
+                    SelectedMedia = refreshed;
+                    EditableCaption = refreshed.Caption;
+                }
+                MediaDetailsUpdated?.Invoke(this, refreshed);
+            }).ConfigureAwait(false);
+        }
     }
 
     public async Task OpenViewerAsync(int mediaId)
@@ -786,6 +1135,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public async Task AfterBatchRenameOrImportAsync()
     {
         _mediaPathCache.Clear();
+        _mediaDetailsCache.Clear();
         await RefreshSidebarAsync().ConfigureAwait(false);
         await ExecuteQueryAsync().ConfigureAwait(false);
         if (SelectedMediaId > 0)
@@ -796,13 +1146,26 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task RefreshSelectionAfterMutationAsync(bool requeryGrid = true)
     {
-        if (SelectedMediaId > 0)
+        var selectedIds = GetSelectedMediaIds();
+        if (selectedIds.Length > 0)
         {
-            var refreshed = await _catalog.GetMediaByIdAsync(SelectedMediaId).ConfigureAwait(false);
+            var batch = await _catalog.GetMediaBatchByIdsAsync(selectedIds).ConfigureAwait(false);
+            foreach (var kv in batch)
+            {
+                _mediaDetailsCache.Set(kv.Key, kv.Value, 1);
+            }
+            var primary = SelectedMediaId > 0 ? batch.GetValueOrDefault(SelectedMediaId) : null;
             await RunOnUiAsync(() =>
             {
-                SelectedMedia = refreshed;
-                EditableCaption = refreshed?.Caption ?? string.Empty;
+                if (SelectedMediaId > 0)
+                {
+                    SelectedMedia = primary;
+                    EditableCaption = primary?.Caption ?? string.Empty;
+                }
+                foreach (var item in batch.Values)
+                {
+                    MediaDetailsUpdated?.Invoke(this, item);
+                }
             }).ConfigureAwait(false);
         }
 
@@ -931,6 +1294,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
+            _mediaDetailsCache.Clear();
             await RefreshSidebarAsync().ConfigureAwait(false);
             await ExecuteQueryAsync().ConfigureAwait(false);
         }
@@ -960,5 +1324,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ThumbnailScheduler.Dispose();
         ViewerPreload.Dispose();
         _thumbCache.Dispose();
+        _mediaDetailsCache.Dispose();
     }
 }

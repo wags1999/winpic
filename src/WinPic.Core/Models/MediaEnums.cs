@@ -34,11 +34,36 @@ public enum SortDirection : byte
 public enum MediaGroupBy : byte
 {
     None = 0,
-    Month = 1,
-    Day = 2,
-    Folder = 3,
-    Rating = 4,
-    MediaType = 5
+    Auto = 1,
+    DateTaken = 2,
+    MonthTaken = 3,
+    YearTaken = 4,
+    TimeTaken = 5,
+    FileSize = 6,
+    ImageSize = 7,
+    Orientation = 8,
+    FileType = 9,
+    MediaType = 10,
+    Rating = 11,
+    Flag = 12,
+    Folder = 13,
+    Tag = 14,
+    People = 15,
+    Geotag = 16,
+    Camera = 17
+}
+
+public enum GalleryViewMode : byte
+{
+    Thumbnails = 0,
+    ThumbnailsWithDateTaken = 1,
+    ThumbnailsWithDateModified = 2,
+    ThumbnailsWithFileSize = 3,
+    ThumbnailsWithImageSize = 4,
+    ThumbnailsWithRating = 5,
+    ThumbnailsWithCaption = 6,
+    ThumbnailsWithFileName = 7,
+    Details = 8
 }
 
 public enum CacheVariant : byte

@@ -3,9 +3,6 @@
     x:Class="WinPic.App.Controls.MediaTileControl"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    PointerEntered="OnPointerEntered"
-    PointerMoved="OnPointerMoved"
-    PointerExited="OnPointerExited"
     Tapped="OnTapped"
     DoubleTapped="OnDoubleTapped">
 
@@ -16,100 +13,219 @@
         BorderThickness="2"
         CornerRadius="6"
         Margin="3">
-        <Grid>
-            <!-- Instant Lightweight Placeholder Icon (shown immediately while background thread decodes thumbnail) -->
-            <FontIcon
-                x:Name="PlaceholderIcon"
-                Glyph="&#xE91B;"
-                FontSize="34"
-                Opacity="0.28"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Center" />
+        <Grid x:Name="OuterLayoutGrid">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="ThumbColumn" Width="*" />
+                <ColumnDefinition x:Name="DetailsColumn" Width="0" />
+            </Grid.ColumnDefinitions>
 
-            <!-- Primary Thumbnail Image -->
-            <Image
-                x:Name="ThumbImage"
-                Stretch="UniformToFill"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Center" />
+            <!-- Primary Thumbnail Surface (Row 0, Col 0) -->
+            <Grid
+                x:Name="ThumbContainer"
+                Grid.Row="0"
+                Grid.Column="0"
+                Background="Transparent"
+                PointerEntered="OnThumbPointerEntered"
+                PointerMoved="OnThumbPointerMoved"
+                PointerExited="OnThumbPointerExited">
 
-            <!-- Video Hover Scrubbing Sprite Canvas -->
-            <Canvas
-                x:Name="HoverSpriteHost"
-                Visibility="Collapsed"
-                IsHitTestVisible="False">
+                <!-- Instant Lightweight Placeholder Icon (shown while background thread decodes thumbnail) -->
+                <FontIcon
+                    x:Name="PlaceholderIcon"
+                    Glyph="&#xE91B;"
+                    FontSize="34"
+                    Opacity="0.28"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center" />
+
+                <!-- Primary Thumbnail Image -->
                 <Image
-                    x:Name="HoverSpriteImage"
-                    Stretch="Fill" />
-            </Canvas>
+                    x:Name="ThumbImage"
+                    Stretch="UniformToFill"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center" />
 
-            <!-- Subtle Hover Scrub Progress Bar -->
-            <Border
-                x:Name="ScrubTrack"
-                Visibility="Collapsed"
-                Height="3"
-                VerticalAlignment="Bottom"
-                Background="#66000000">
+                <!-- Video Hover Scrubbing Sprite Canvas -->
+                <Canvas
+                    x:Name="HoverSpriteHost"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False">
+                    <Image
+                        x:Name="HoverSpriteImage"
+                        Stretch="Fill" />
+                </Canvas>
+
+                <!-- Subtle Hover Scrub Progress Bar -->
                 <Border
-                    x:Name="ScrubIndicator"
+                    x:Name="ScrubTrack"
+                    Visibility="Collapsed"
+                    Height="3"
+                    VerticalAlignment="Bottom"
+                    Background="#66000000">
+                    <Border
+                        x:Name="ScrubIndicator"
+                        HorizontalAlignment="Left"
+                        Width="0"
+                        Background="{ThemeResource SystemAccentColorLight1}" />
+                </Border>
+
+                <!-- Top-Left RAW / Flag Badge -->
+                <StackPanel
+                    Orientation="Horizontal"
+                    Spacing="4"
                     HorizontalAlignment="Left"
-                    Width="0"
-                    Background="{ThemeResource SystemAccentColorLight1}" />
-            </Border>
-
-            <!-- Top-Left RAW / Flag Badge -->
-            <StackPanel
-                Orientation="Horizontal"
-                Spacing="4"
-                HorizontalAlignment="Left"
-                VerticalAlignment="Top"
-                Margin="6">
-                <Border
-                    x:Name="RawBadge"
-                    Visibility="Collapsed"
-                    Background="#CC1A1A1A"
-                    CornerRadius="4"
-                    Padding="5,2">
-                    <TextBlock Text="RAW" FontSize="10" FontWeight="SemiBold" Foreground="White" />
-                </Border>
-                <Border
-                    x:Name="FlagBadge"
-                    Visibility="Collapsed"
-                    Background="#CC0E7A0D"
-                    CornerRadius="4"
-                    Padding="5,2">
-                    <FontIcon Glyph="&#xE7C1;" FontSize="10" Foreground="White" />
-                </Border>
-            </StackPanel>
-
-            <!-- Bottom-Right Video Duration Pill -->
-            <Border
-                x:Name="VideoDurationBadge"
-                Visibility="Collapsed"
-                HorizontalAlignment="Right"
-                VerticalAlignment="Bottom"
-                Margin="6"
-                Background="#CC000000"
-                CornerRadius="4"
-                Padding="6,2">
-                <StackPanel Orientation="Horizontal" Spacing="4">
-                    <FontIcon Glyph="&#xE768;" FontSize="9" Foreground="White" />
-                    <TextBlock x:Name="VideoDurationText" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                    VerticalAlignment="Top"
+                    Margin="6">
+                    <Border
+                        x:Name="RawBadge"
+                        Visibility="Collapsed"
+                        Background="#CC1A1A1A"
+                        CornerRadius="4"
+                        Padding="5,2">
+                        <TextBlock Text="RAW" FontSize="10" FontWeight="SemiBold" Foreground="White" />
+                    </Border>
+                    <Border
+                        x:Name="FlagBadge"
+                        Visibility="Collapsed"
+                        Background="#CC0E7A0D"
+                        CornerRadius="4"
+                        Padding="5,2">
+                        <FontIcon Glyph="&#xE7C1;" FontSize="10" Foreground="White" />
+                    </Border>
                 </StackPanel>
-            </Border>
 
-            <!-- Bottom-Left Star Rating Overlay -->
-            <Border
-                x:Name="RatingBadge"
+                <!-- Bottom-Right Video Duration Pill -->
+                <Border
+                    x:Name="VideoDurationBadge"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="6"
+                    Background="#CC000000"
+                    CornerRadius="4"
+                    Padding="6,2">
+                    <StackPanel Orientation="Horizontal" Spacing="4">
+                        <FontIcon Glyph="&#xE768;" FontSize="9" Foreground="White" />
+                        <TextBlock x:Name="VideoDurationText" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Bottom-Left Star Rating Overlay (hidden when Rating or Details view already displays stars) -->
+                <Border
+                    x:Name="RatingBadge"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Bottom"
+                    Margin="6"
+                    Background="#AA000000"
+                    CornerRadius="4"
+                    Padding="5,1">
+                    <TextBlock x:Name="RatingText" FontSize="11" Foreground="#FFD700" />
+                </Border>
+            </Grid>
+
+            <!-- Bottom Footer for "Thumbnails with ..." View Modes (Row 1, Col 0) -->
+            <Grid
+                x:Name="FooterPanel"
+                Grid.Row="1"
+                Grid.Column="0"
                 Visibility="Collapsed"
-                HorizontalAlignment="Left"
-                VerticalAlignment="Bottom"
-                Margin="6"
-                Background="#AA000000"
-                CornerRadius="4"
-                Padding="5,1">
-                <TextBlock x:Name="RatingText" FontSize="11" Foreground="#FFD700" />
-            </Border>
+                Padding="6,4"
+                MinHeight="28">
+                <TextBlock
+                    x:Name="FooterMetaText"
+                    Visibility="Collapsed"
+                    FontSize="12"
+                    Opacity="0.88"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    TextTrimming="CharacterEllipsis" />
+
+                <StackPanel
+                    x:Name="FooterStarsPanel"
+                    Visibility="Collapsed"
+                    Orientation="Horizontal"
+                    Spacing="2"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center" />
+
+                <Grid x:Name="FooterCaptionHost" Visibility="Collapsed">
+                    <TextBlock
+                        x:Name="FooterCaptionDisplay"
+                        FontSize="12"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        TextTrimming="CharacterEllipsis"
+                        Tapped="OnCaptionDisplayTapped" />
+                    <TextBox
+                        x:Name="FooterCaptionEdit"
+                        Visibility="Collapsed"
+                        FontSize="12"
+                        Padding="6,2"
+                        MinHeight="24"
+                        PlaceholderText="Add caption"
+                        KeyDown="OnCaptionEditKeyDown"
+                        LostFocus="OnCaptionEditLostFocus"
+                        Tapped="OnInteractiveElementTapped" />
+                </Grid>
+            </Grid>
+
+            <!-- Right-Side Column for WPG "Details" View Mode (Row 0, Col 1) -->
+            <StackPanel
+                x:Name="DetailsPanel"
+                Grid.Row="0"
+                Grid.Column="1"
+                Visibility="Collapsed"
+                Padding="12,6,8,6"
+                Spacing="2"
+                VerticalAlignment="Center">
+                <TextBlock
+                    x:Name="DetailFileName"
+                    FontSize="12"
+                    FontWeight="SemiBold"
+                    TextTrimming="CharacterEllipsis" />
+                <TextBlock
+                    x:Name="DetailDateTaken"
+                    FontSize="12"
+                    Opacity="0.82"
+                    TextTrimming="CharacterEllipsis" />
+                <TextBlock
+                    x:Name="DetailFileSize"
+                    FontSize="12"
+                    Opacity="0.82"
+                    TextTrimming="CharacterEllipsis" />
+                <TextBlock
+                    x:Name="DetailDimensions"
+                    FontSize="12"
+                    Opacity="0.82"
+                    TextTrimming="CharacterEllipsis" />
+                <StackPanel
+                    x:Name="DetailStarsPanel"
+                    Orientation="Horizontal"
+                    Spacing="1"
+                    Margin="0,2,0,1" />
+                <Grid x:Name="DetailCaptionHost" Margin="0,1,0,0">
+                    <TextBlock
+                        x:Name="DetailCaptionDisplay"
+                        FontSize="12"
+                        TextTrimming="CharacterEllipsis"
+                        Tapped="OnCaptionDisplayTapped" />
+                    <TextBox
+                        x:Name="DetailCaptionEdit"
+                        Visibility="Collapsed"
+                        FontSize="12"
+                        Padding="6,2"
+                        MinHeight="24"
+                        PlaceholderText="Add caption"
+                        KeyDown="OnCaptionEditKeyDown"
+                        LostFocus="OnCaptionEditLostFocus"
+                        Tapped="OnInteractiveElementTapped" />
+                </Grid>
+            </StackPanel>
         </Grid>
     </Border>
 </UserControl>

@@ -582,7 +582,10 @@ public static class Phase2Dialogs
                 EnableOnnxLocalAi = enableOnnxCheck.IsChecked ?? true,
                 EnableOllamaVlm = enableOllamaCheck.IsChecked ?? false,
                 OllamaEndpoint = string.IsNullOrWhiteSpace(ollamaEndpointBox.Text) ? "http://localhost:11434" : ollamaEndpointBox.Text.Trim(),
-                OllamaModel = string.IsNullOrWhiteSpace(ollamaModelCombo.Text) ? "gemma3:4b" : ollamaModelCombo.Text.Trim()
+                OllamaModel = string.IsNullOrWhiteSpace(ollamaModelCombo.Text) ? "gemma3:4b" : ollamaModelCombo.Text.Trim(),
+                GalleryGroupBy = current.GalleryGroupBy,
+                GalleryGroupDirection = current.GalleryGroupDirection,
+                GalleryViewMode = current.GalleryViewMode
             };
             await vm.SettingsService.SaveAsync(updated);
             vm.StatusText = "Settings saved.";

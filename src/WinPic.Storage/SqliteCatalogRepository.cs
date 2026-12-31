@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using WinPic.Core.Abstractions;
@@ -775,7 +776,496 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
             """);
         sb.AppendLine();
 
+        AppendFilterClausesAndOrderBy(sb, cmd, query, extraJoinClause: null, alreadyJoinedFolders: false);
+        cmd.CommandText = sb.ToString();
+
+        var results = new List<MediaIndexSlot>(1024);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            results.Add(ReadSlotFromReader(reader));
+        }
+
+        return [.. results];
+    }
+
+    public async Task<IReadOnlyList<MediaGroupBucket>> QueryGroupedSlotsAsync(
+        MediaQuery query,
+        MediaGroupBy groupBy,
+        SortDirection groupDirection,
+        CancellationToken ct = default)
+    {
+        if (groupBy == MediaGroupBy.None)
+        {
+            return [];
+        }
+
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+
+        // Fast path: groupings that only require columns already present in MediaIndexSlot
+        if (groupBy is MediaGroupBy.Auto or MediaGroupBy.DateTaken or MediaGroupBy.MonthTaken
+            or MediaGroupBy.YearTaken or MediaGroupBy.TimeTaken or MediaGroupBy.Orientation
+            or MediaGroupBy.MediaType or MediaGroupBy.Rating or MediaGroupBy.Flag)
+        {
+            var slots = await QueryIndexSlotsAsync(query, ct).ConfigureAwait(false);
+            if (slots.Length == 0) return [];
+
+            var effectiveGroupBy = groupBy;
+            if (groupBy == MediaGroupBy.Auto)
+            {
+                // Match Windows Photo Gallery "Auto": Month taken across multi-month views, Date taken for single-month / small views
+                var distinctMonths = new HashSet<int>();
+                for (var i = 0; i < slots.Length && distinctMonths.Count < 2; i++)
+                {
+                    var dt = slots[i].DateTakenUtc.ToLocalTime();
+                    distinctMonths.Add(dt.Year * 100 + dt.Month);
+                }
+                effectiveGroupBy = distinctMonths.Count > 1 && slots.Length > 30
+                    ? MediaGroupBy.MonthTaken
+                    : MediaGroupBy.DateTaken;
+            }
+
+            return GroupSlotsInMemory(slots, effectiveGroupBy, groupDirection);
+        }
+
+        // Extended single-pass SQLite queries for FileSize, ImageSize, FileType, Folder, Geotag, Camera, Tag, People
+        var sb = new StringBuilder();
+        var alreadyJoinedFolders = false;
+        string? extraJoin = null;
+
+        switch (groupBy)
+        {
+            case MediaGroupBy.FileSize:
+                sb.AppendLine("""
+                    SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                           m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                           m.HasHoverSprite, m.HasEdits, m.FileSize
+                    FROM MediaItems m
+                    """);
+                break;
+            case MediaGroupBy.ImageSize:
+                sb.AppendLine("""
+                    SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                           m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                           m.HasHoverSprite, m.HasEdits
+                    FROM MediaItems m
+                    """);
+                break;
+            case MediaGroupBy.FileType:
+                sb.AppendLine("""
+                    SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                           m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                           m.HasHoverSprite, m.HasEdits, m.Extension
+                    FROM MediaItems m
+                    """);
+                break;
+            case MediaGroupBy.Folder:
+                alreadyJoinedFolders = true;
+                sb.AppendLine("""
+                    SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                           m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                           m.HasHoverSprite, m.HasEdits, f.Path
+                    FROM MediaItems m
+                    JOIN Folders f ON f.FolderId = m.FolderId
+                    """);
+                break;
+            case MediaGroupBy.Geotag:
+                sb.AppendLine("""
+                    SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                           m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                           m.HasHoverSprite, m.HasEdits, m.LocationName, m.Latitude
+                    FROM MediaItems m
+                    """);
+                break;
+            case MediaGroupBy.Camera:
+                sb.AppendLine("""
+                    SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                           m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                           m.HasHoverSprite, m.HasEdits, m.CameraMakeModel
+                    FROM MediaItems m
+                    """);
+                break;
+            case MediaGroupBy.Tag:
+                extraJoin = "LEFT JOIN MediaTags gmt ON gmt.MediaId = m.MediaId LEFT JOIN Tags gt ON gt.TagId = gmt.TagId";
+                sb.AppendLine("""
+                    SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                           m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                           m.HasHoverSprite, m.HasEdits, gt.Name
+                    FROM MediaItems m
+                    """);
+                break;
+            case MediaGroupBy.People:
+                extraJoin = "LEFT JOIN (SELECT mtp.MediaId, tp.Name FROM MediaTags mtp JOIN Tags tp ON tp.TagId = mtp.TagId WHERE tp.Name LIKE 'People/%') gt ON gt.MediaId = m.MediaId";
+                sb.AppendLine("""
+                    SELECT m.MediaId, m.FolderId, m.DateTakenUtcTicks, m.FileModifiedUtcTicks,
+                           m.DurationMs, m.Width, m.Height, m.MediaType, m.Rating, m.Flag,
+                           m.HasHoverSprite, m.HasEdits, gt.Name
+                    FROM MediaItems m
+                    """);
+                break;
+        }
+
+        AppendFilterClausesAndOrderBy(sb, cmd, query, extraJoin, alreadyJoinedFolders);
+        cmd.CommandText = sb.ToString();
+
+        var buckets = new Dictionary<string, (string Title, string? Subtitle, string SortKey, List<MediaIndexSlot> Items)>(StringComparer.OrdinalIgnoreCase);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var slot = ReadSlotFromReader(reader);
+            string key;
+            string title;
+            string? subtitle = null;
+            string sortKey;
+
+            switch (groupBy)
+            {
+                case MediaGroupBy.FileSize:
+                {
+                    var bytes = reader.GetInt64(12);
+                    (key, title, sortKey) = bytes switch
+                    {
+                        >= 25L * 1024 * 1024 => ("huge", "Huge (> 25 MB)", "5"),
+                        >= 5L * 1024 * 1024 => ("large", "Large (5 – 25 MB)", "4"),
+                        >= 1L * 1024 * 1024 => ("medium", "Medium (1 – 5 MB)", "3"),
+                        >= 100L * 1024 => ("small", "Small (100 KB – 1 MB)", "2"),
+                        _ => ("tiny", "Tiny (< 100 KB)", "1")
+                    };
+                    break;
+                }
+                case MediaGroupBy.ImageSize:
+                {
+                    var w = reader.GetInt32(5);
+                    var h = reader.GetInt32(6);
+                    var mp = (long)w * h / 1_000_000.0;
+                    (key, title, sortKey) = (w <= 0 || h <= 0)
+                        ? ("unknown", "Unknown Size", "0")
+                        : mp switch
+                        {
+                            >= 20.0 => ("vlarge", "Very Large (> 20 MP)", "4"),
+                            >= 8.0 => ("large", "Large (8 – 20 MP)", "3"),
+                            >= 2.0 => ("medium", "Medium (2 – 8 MP)", "2"),
+                            _ => ("small", "Small (< 2 MP)", "1")
+                        };
+                    break;
+                }
+                case MediaGroupBy.FileType:
+                {
+                    var ext = reader.IsDBNull(12) ? string.Empty : reader.GetString(12).Trim().TrimStart('.').ToUpperInvariant();
+                    if (string.IsNullOrEmpty(ext)) ext = "OTHER";
+                    key = ext;
+                    title = $".{ext} Files";
+                    sortKey = ext;
+                    break;
+                }
+                case MediaGroupBy.Folder:
+                {
+                    var path = reader.GetString(12);
+                    var name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    if (string.IsNullOrEmpty(name)) name = path;
+                    key = path;
+                    title = name;
+                    subtitle = path;
+                    sortKey = name;
+                    break;
+                }
+                case MediaGroupBy.Geotag:
+                {
+                    var loc = reader.IsDBNull(12) ? string.Empty : reader.GetString(12).Trim();
+                    var hasLat = !reader.IsDBNull(13);
+                    if (!string.IsNullOrEmpty(loc))
+                    {
+                        key = loc;
+                        title = loc;
+                        sortKey = "2_" + loc;
+                    }
+                    else if (hasLat)
+                    {
+                        key = "__geo_coords";
+                        title = "Geotagged (Coordinates)";
+                        sortKey = "1_coords";
+                    }
+                    else
+                    {
+                        key = "__no_geo";
+                        title = "No Geotag";
+                        sortKey = "0_none";
+                    }
+                    break;
+                }
+                case MediaGroupBy.Camera:
+                {
+                    var cam = reader.IsDBNull(12) ? string.Empty : reader.GetString(12).Trim();
+                    if (string.IsNullOrEmpty(cam))
+                    {
+                        key = "__no_cam";
+                        title = "Unknown Camera";
+                        sortKey = "0_none";
+                    }
+                    else
+                    {
+                        key = cam;
+                        title = cam;
+                        sortKey = "1_" + cam;
+                    }
+                    break;
+                }
+                case MediaGroupBy.Tag:
+                {
+                    var tag = reader.IsDBNull(12) ? string.Empty : reader.GetString(12).Trim();
+                    if (string.IsNullOrEmpty(tag))
+                    {
+                        key = "__untagged";
+                        title = "Untagged";
+                        sortKey = "0_untagged";
+                    }
+                    else
+                    {
+                        key = tag;
+                        title = tag;
+                        sortKey = "1_" + tag;
+                    }
+                    break;
+                }
+                case MediaGroupBy.People:
+                {
+                    var tag = reader.IsDBNull(12) ? string.Empty : reader.GetString(12).Trim();
+                    if (string.IsNullOrEmpty(tag))
+                    {
+                        key = "__no_people";
+                        title = "No People Tagged";
+                        sortKey = "0_none";
+                    }
+                    else
+                    {
+                        var personName = tag.StartsWith("People/", StringComparison.OrdinalIgnoreCase)
+                            ? tag["People/".Length..]
+                            : tag;
+                        key = tag;
+                        title = personName;
+                        sortKey = "1_" + personName;
+                    }
+                    break;
+                }
+                default:
+                    continue;
+            }
+
+            if (!buckets.TryGetValue(key, out var bucket))
+            {
+                bucket = (title, subtitle, sortKey, new List<MediaIndexSlot>(32));
+                buckets[key] = bucket;
+            }
+            bucket.Items.Add(slot);
+        }
+
+        // For text-based groupings (Folder, Tag, People, Camera, FileType, Geotag), keep empty/unknown last in Ascending and natural A-Z / Z-A order
+        var ordered = groupDirection == SortDirection.Ascending
+            ? buckets.OrderBy(kv => kv.Value.SortKey, StringComparer.OrdinalIgnoreCase)
+            : buckets.OrderByDescending(kv => kv.Value.SortKey, StringComparer.OrdinalIgnoreCase);
+
+        return ordered
+            .Select(kv => new MediaGroupBucket
+            {
+                Key = kv.Key,
+                Title = kv.Value.Title,
+                Subtitle = kv.Value.Subtitle,
+                Slots = [.. kv.Value.Items],
+                IsExpanded = true
+            })
+            .ToArray();
+    }
+
+    private static IReadOnlyList<MediaGroupBucket> GroupSlotsInMemory(
+        MediaIndexSlot[] slots,
+        MediaGroupBy groupBy,
+        SortDirection groupDirection)
+    {
+        var buckets = new Dictionary<string, (string Title, string SortKey, List<MediaIndexSlot> Items)>(StringComparer.Ordinal);
+
+        foreach (var slot in slots)
+        {
+            string key;
+            string title;
+            string sortKey;
+
+            switch (groupBy)
+            {
+                case MediaGroupBy.MonthTaken:
+                {
+                    if (slot.DateTakenUtcTicks <= 0)
+                    {
+                        key = "0000-00";
+                        title = "Unknown Date";
+                        sortKey = "0000-00";
+                    }
+                    else
+                    {
+                        var local = slot.DateTakenUtc.ToLocalTime();
+                        key = $"{local.Year:D4}-{local.Month:D2}";
+                        title = local.ToString("MMMM yyyy", CultureInfo.CurrentCulture);
+                        sortKey = key;
+                    }
+                    break;
+                }
+                case MediaGroupBy.DateTaken:
+                {
+                    if (slot.DateTakenUtcTicks <= 0)
+                    {
+                        key = "0000-00-00";
+                        title = "Unknown Date";
+                        sortKey = "0000-00-00";
+                    }
+                    else
+                    {
+                        var local = slot.DateTakenUtc.ToLocalTime();
+                        key = $"{local.Year:D4}-{local.Month:D2}-{local.Day:D2}";
+                        title = local.ToString("MMMM d, yyyy", CultureInfo.CurrentCulture);
+                        sortKey = key;
+                    }
+                    break;
+                }
+                case MediaGroupBy.YearTaken:
+                {
+                    if (slot.DateTakenUtcTicks <= 0)
+                    {
+                        key = "0000";
+                        title = "Unknown Year";
+                        sortKey = "0000";
+                    }
+                    else
+                    {
+                        var yr = slot.DateTakenUtc.ToLocalTime().Year;
+                        key = yr.ToString("D4", CultureInfo.InvariantCulture);
+                        title = yr.ToString(CultureInfo.InvariantCulture);
+                        sortKey = key;
+                    }
+                    break;
+                }
+                case MediaGroupBy.TimeTaken:
+                {
+                    var hr = slot.DateTakenUtcTicks > 0 ? slot.DateTakenUtc.ToLocalTime().Hour : -1;
+                    (key, title, sortKey) = hr switch
+                    {
+                        >= 6 and < 12 => ("morning", "Morning (6 AM – 12 PM)", "4"),
+                        >= 12 and < 17 => ("afternoon", "Afternoon (12 PM – 5 PM)", "3"),
+                        >= 17 and < 21 => ("evening", "Evening (5 PM – 9 PM)", "2"),
+                        >= 0 => ("night", "Night (9 PM – 6 AM)", "1"),
+                        _ => ("unknown", "Unknown Time", "0")
+                    };
+                    break;
+                }
+                case MediaGroupBy.Orientation:
+                {
+                    var ar = slot.AspectRatio;
+                    (key, title, sortKey) = ar > 1.05f
+                        ? ("landscape", "Landscape", "3")
+                        : ar < 0.95f
+                            ? ("portrait", "Portrait", "2")
+                            : ("square", "Square", "1");
+                    break;
+                }
+                case MediaGroupBy.MediaType:
+                {
+                    (key, title, sortKey) = slot.MediaType switch
+                    {
+                        MediaType.Photo => ("photo", "Photos", "4"),
+                        MediaType.Video => ("video", "Videos", "3"),
+                        MediaType.RawPhoto => ("raw", "RAW Photos", "2"),
+                        MediaType.AnimatedImage => ("anim", "Animated Images", "1"),
+                        _ => ("other", "Other", "0")
+                    };
+                    break;
+                }
+                case MediaGroupBy.Rating:
+                {
+                    (key, title, sortKey) = slot.Rating switch
+                    {
+                        5 => ("5", "★★★★★ (5 Stars)", "5"),
+                        4 => ("4", "★★★★ (4 Stars)", "4"),
+                        3 => ("3", "★★★ (3 Stars)", "3"),
+                        2 => ("2", "★★ (2 Stars)", "2"),
+                        1 => ("1", "★ (1 Star)", "1"),
+                        _ => ("0", "Unrated", "0")
+                    };
+                    break;
+                }
+                case MediaGroupBy.Flag:
+                {
+                    (key, title, sortKey) = slot.Flag switch
+                    {
+                        MediaFlag.Pick => ("pick", "Picked", "2"),
+                        MediaFlag.None => ("none", "Unflagged", "1"),
+                        MediaFlag.Reject => ("reject", "Rejected", "0"),
+                        _ => ("none", "Unflagged", "1")
+                    };
+                    break;
+                }
+                default:
+                    key = "all";
+                    title = "All Media";
+                    sortKey = "0";
+                    break;
+            }
+
+            if (!buckets.TryGetValue(key, out var bucket))
+            {
+                bucket = (title, sortKey, new List<MediaIndexSlot>(64));
+                buckets[key] = bucket;
+            }
+            bucket.Items.Add(slot);
+        }
+
+        var ordered = groupDirection == SortDirection.Ascending
+            ? buckets.OrderBy(kv => kv.Value.SortKey, StringComparer.Ordinal)
+            : buckets.OrderByDescending(kv => kv.Value.SortKey, StringComparer.Ordinal);
+
+        return ordered
+            .Select(kv => new MediaGroupBucket
+            {
+                Key = kv.Key,
+                Title = kv.Value.Title,
+                Slots = [.. kv.Value.Items],
+                IsExpanded = true
+            })
+            .ToArray();
+    }
+
+    private static MediaIndexSlot ReadSlotFromReader(SqliteDataReader reader)
+    {
+        var dateTaken = reader.GetInt64(2);
+        if (dateTaken <= 0) dateTaken = reader.GetInt64(3);
+        var w = reader.GetInt32(5);
+        var h = reader.GetInt32(6);
+
+        return new MediaIndexSlot(
+            MediaId: reader.GetInt32(0),
+            FolderId: reader.GetInt32(1),
+            DateTakenUtcTicks: dateTaken,
+            DurationMs: reader.GetInt32(4),
+            AspectRatioThousandths: MediaIndexSlot.EncodeAspectRatio(w, h),
+            MediaType: (MediaType)reader.GetInt32(7),
+            Rating: (byte)reader.GetInt32(8),
+            Flag: (MediaFlag)reader.GetInt32(9),
+            HasHoverSprite: reader.GetInt32(10) != 0,
+            HasEdits: reader.GetInt32(11) != 0);
+    }
+
+    private static void AppendFilterClausesAndOrderBy(
+        StringBuilder sb,
+        SqliteCommand cmd,
+        MediaQuery query,
+        string? extraJoinClause,
+        bool alreadyJoinedFolders)
+    {
         var where = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(extraJoinClause))
+        {
+            sb.AppendLine(extraJoinClause);
+        }
 
         if (!string.IsNullOrWhiteSpace(query.SearchText))
         {
@@ -792,7 +1282,10 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
         {
             if (query.IncludeSubfolders)
             {
-                sb.AppendLine("JOIN Folders f ON f.FolderId = m.FolderId");
+                if (!alreadyJoinedFolders)
+                {
+                    sb.AppendLine("JOIN Folders f ON f.FolderId = m.FolderId");
+                }
                 where.Add("(m.FolderId = @folderId OR f.Path LIKE (SELECT Path || '\\%' FROM Folders WHERE FolderId = @folderId))");
             }
             else
@@ -912,32 +1405,6 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
             _ => "m.DateTakenUtcTicks"
         };
         sb.Append($"ORDER BY {orderCol} {dir}, m.MediaId {dir};");
-
-        cmd.CommandText = sb.ToString();
-
-        var results = new List<MediaIndexSlot>(1024);
-        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await reader.ReadAsync(ct).ConfigureAwait(false))
-        {
-            var dateTaken = reader.GetInt64(2);
-            if (dateTaken <= 0) dateTaken = reader.GetInt64(3);
-            var w = reader.GetInt32(5);
-            var h = reader.GetInt32(6);
-
-            results.Add(new MediaIndexSlot(
-                MediaId: reader.GetInt32(0),
-                FolderId: reader.GetInt32(1),
-                DateTakenUtcTicks: dateTaken,
-                DurationMs: reader.GetInt32(4),
-                AspectRatioThousandths: MediaIndexSlot.EncodeAspectRatio(w, h),
-                MediaType: (MediaType)reader.GetInt32(7),
-                Rating: (byte)reader.GetInt32(8),
-                Flag: (MediaFlag)reader.GetInt32(9),
-                HasHoverSprite: reader.GetInt32(10) != 0,
-                HasEdits: reader.GetInt32(11) != 0));
-        }
-
-        return [.. results];
     }
 
     public async Task<MediaItem?> GetMediaByIdAsync(int mediaId, CancellationToken ct = default)
