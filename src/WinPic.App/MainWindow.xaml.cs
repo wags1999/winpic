@@ -413,7 +413,8 @@ public sealed partial class MainWindow : Window
         try
         {
             var decoder = (WinPic.Core.Abstractions.IImageDecoder)App.Services.GetService(typeof(WinPic.Core.Abstractions.IImageDecoder))!;
-            var importWin = new ImportWindow(_vm, decoder);
+            var suggester = (WinPic.Core.Abstractions.IImportSuggestionService)App.Services.GetService(typeof(WinPic.Core.Abstractions.IImportSuggestionService))!;
+            var importWin = new ImportWindow(_vm, decoder, suggester);
             importWin.Activate();
         }
         catch (Exception ex)
@@ -462,7 +463,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            await Phase2Dialogs.ShowSettingsDialogAsync(RootGrid.XamlRoot, _vm);
+            await Phase2Dialogs.ShowSettingsDialogAsync(RootGrid.XamlRoot, _vm, this);
         }
         catch (Exception ex)
         {

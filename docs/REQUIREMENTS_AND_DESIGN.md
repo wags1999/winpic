@@ -507,6 +507,15 @@ AI features are **completely optional, opt-in, and 100% offline**. Models are do
 | **Semantic Search (Optional)** | SigLIP / MobileCLIP-S2 (Image + Text Encoders) | ~180 MB | Computes image embeddings during idle time; enables natural-language queries (*"birthday cake with candles"*) blended seamlessly with SQLite FTS5 keyword results. |
 | **Sharpness / Blur & Eye-Open Score** | Lightweight Laplacian + Landmark EAR | `< 1 MB` | Assists *Duplicate/Burst Culling* and *Photo Fuse* by highlighting sharpest shots with open eyes. |
 
+#### Smart Import Suggestion Engine (`WinPic.AI`)
+During USB device (iPhone/Android/Camera via WPD) or folder import, `ImportSuggestionOrchestrator` runs asynchronously on background threads per import group to propose clickable **Group Name** and **Tag** chips (with provenance badges) by fusing up to six local, privacy-first signals:
+1. **iCloud Calendar & `.ics` Sync (`ICloudCalendarService`, `IcsCalendarParser`):** Supports direct iCloud CalDAV sync (Apple ID + App-Specific Password encrypted locally with Windows DPAPI `DataProtectionScope.CurrentUser`) AND subscribed `webcal://`/`https://` URLs or local `.ics` files (including RFC 5545 line unfolding and yearly `RRULE` expansion). Events are cached offline in SQLite (`CalendarEvents`) and matched against each import group's time range (±45 min cushion).
+2. **Offline Reverse Geocoding (`OfflineReverseGeocoder`):** Matches group GPS EXIF coordinates to cities and national parks completely offline using a built-in gazetteer plus optional local GeoNames `cities.txt`.
+3. **Previous Media Library History (`HistoricalLibrarySignalProvider`):** Zero-model mining of the user's existing SQLite catalog for nearby tagged media (within 2 km), same-date recurring events from prior years (birthdays/anniversaries), major holidays, and tag co-occurrence.
+4. **Local ONNX Face Recognition (`OnnxFaceRecognitionService`):** Runs SCRFD-500M + ArcFace MobileFaceNet via ONNX Runtime DirectML (with CPU fallback) on representative thumbnails to suggest `People/<Name>` tags against `People` centroids in SQLite.
+5. **Local ONNX CLIP Visual Tagging (`OnnxClipVisionService`):** Runs quantized CLIP ViT-B/32 vision + text encoders via DirectML to match thumbnails zero-shot against the user's own existing tag vocabulary plus curated scenes.
+6. **Optional Local Ollama VLM (`OllamaVisionClient`):** Strictly local (`http://localhost:11434`) hook to vision-language models (e.g., `gemma3:4b`, `qwen2.5vl:3b`) that fuses sample thumbnails with calendar, GPS, people, and existing user tags to generate natural human-style group titles and tags.
+
 ---
 
 ## 7. Reliability, Data Safety & Testing Strategy

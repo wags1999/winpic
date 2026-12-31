@@ -373,6 +373,68 @@ public sealed class PortableDeviceSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// Reads only the leading header bytes (default 128 KB) of a media object via WPD_RESOURCE_DEFAULT.
+    /// Fast (~15 ms over USB) and captures embedded EXIF/GPS blocks from JPEG and HEIC photos without transferring multi-MB payloads.
+    /// </summary>
+    public async Task<byte[]?> TryReadObjectHeaderBytesAsync(string objectId, int maxBytes = 131072, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        await _usbLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_disposed) return null;
+
+            var keyDefault = WpdKeys.ResourceDefault;
+            uint optimalBufSize = 0;
+            var hr = _resources!.GetStream(objectId, ref keyDefault, 0 /* STGM_READ */, ref optimalBufSize, out var comStream);
+            if (hr < 0 || comStream is null)
+            {
+                return null;
+            }
+
+            try
+            {
+                var chunkSize = (int)Math.Clamp(optimalBufSize == 0 ? 65536u : optimalBufSize, 16384u, 65536u);
+                var buffer = new byte[chunkSize];
+                var bytesReadPtr = Marshal.AllocCoTaskMem(sizeof(int));
+                using var ms = new MemoryStream(Math.Min(maxBytes, 131072));
+
+                try
+                {
+                    while (ms.Length < maxBytes)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var toRead = (int)Math.Min(buffer.Length, maxBytes - ms.Length);
+                        comStream.Read(buffer, toRead, bytesReadPtr);
+                        var read = Marshal.ReadInt32(bytesReadPtr);
+                        if (read <= 0) break;
+                        ms.Write(buffer, 0, read);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeCoTaskMem(bytesReadPtr);
+                }
+
+                return ms.Length > 0 ? ms.ToArray() : null;
+            }
+            finally
+            {
+                Marshal.FinalReleaseComObject(comStream);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            _usbLock.Release();
+        }
+    }
+
     public async Task<bool> TryDeleteObjectAsync(string objectId, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

@@ -14,13 +14,37 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Row 0: WPG Header -->
+        <!-- Row 0: WPG Header + Overall Smart Suggestions Status -->
         <Grid Grid.Row="0" Margin="0,0,0,10">
-            <StackPanel Spacing="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Spacing="3">
                 <TextBlock Text="Select the groups you want to import" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource SystemAccentColorLight1}" />
                 <TextBlock x:Name="SelectionSummaryText" Text="Connect a phone/camera or choose a folder to begin." FontSize="13" FontWeight="SemiBold" />
                 <TextBlock Text="Your photos and videos are grouped by date and time. Each group will be saved to a different folder. Right-click or hover any photo to split a group." FontSize="12" Opacity="0.7" />
             </StackPanel>
+
+            <!-- Overall Smart Suggestions Progress / Ready Badge -->
+            <Border
+                x:Name="SuggestionsBanner"
+                Grid.Column="1"
+                Visibility="Collapsed"
+                VerticalAlignment="Top"
+                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="14"
+                Padding="12,6"
+                Margin="12,2,0,0">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <ProgressRing x:Name="SuggestionsBannerRing" Width="14" Height="14" IsActive="False" Visibility="Collapsed" />
+                    <FontIcon x:Name="SuggestionsBannerDoneIcon" Glyph="&#xE73E;" FontSize="12" Foreground="#FF2E9E5B" Visibility="Collapsed" />
+                    <TextBlock x:Name="SuggestionsBannerText" FontSize="12" FontWeight="SemiBold" Opacity="0.9" VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
         </Grid>
 
         <!-- Row 1: Source Selector Bar (Connected USB Device or Folder/SD Card) -->
@@ -66,13 +90,30 @@
             </Grid>
         </Border>
 
-        <!-- Row 2: Select All & Destination Summary -->
+        <!-- Row 2: Select All, Expand All / Collapse All & Destination Summary -->
         <Grid Grid.Row="2" Margin="2,0,2,6">
-            <CheckBox
-                x:Name="SelectAllCheckBox"
-                Content="Select all"
-                IsThreeState="True"
-                Click="OnSelectAllClicked" />
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <CheckBox
+                    x:Name="SelectAllCheckBox"
+                    Content="Select all"
+                    IsThreeState="True"
+                    MinWidth="0"
+                    Click="OnSelectAllClicked" />
+                <Button
+                    x:Name="ExpandAllBtn"
+                    Content="Expand all"
+                    FontSize="12"
+                    Padding="10,4"
+                    IsEnabled="False"
+                    Click="OnExpandAllClicked" />
+                <Button
+                    x:Name="CollapseAllBtn"
+                    Content="Collapse all"
+                    FontSize="12"
+                    Padding="10,4"
+                    IsEnabled="False"
+                    Click="OnCollapseAllClicked" />
+            </StackPanel>
             <TextBlock
                 x:Name="DestinationPreviewText"
                 HorizontalAlignment="Right"
@@ -149,10 +190,10 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Left: Collapse/Expand all + More Options -->
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                    <Button x:Name="ExpandCollapseAllBtn" Content="Collapse all" Click="OnExpandCollapseAllClicked" />
+                <!-- Left: More Options + Smart AI/Calendar Setup -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
                     <HyperlinkButton Content="More options" Click="OnMoreOptionsClicked" />
+                    <HyperlinkButton Content="AI &amp; Calendar Setup" Click="OnAiCalendarSetupClicked" />
                 </StackPanel>
 
                 <!-- Center-Right: WPG Adjust Groups Slider -->

@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
 using MetadataExtractor;
 using MetadataExtractor.Formats.Avi;
 using MetadataExtractor.Formats.Bmp;
@@ -10,6 +12,7 @@ using MetadataExtractor.Formats.Png;
 using MetadataExtractor.Formats.QuickTime;
 using MetadataExtractor.Formats.WebP;
 using MetadataExtractor.Formats.Xmp;
+using MetadataExtractor.IO;
 using WinPic.Core.Abstractions;
 using WinPic.Core.Models;
 
@@ -41,6 +44,119 @@ public sealed class FastMetadataReader : IMetadataReader
 
         var imageMeta = ReadImageMetadata(filePath);
         return MergeSidecarIfPresent(filePath, imageMeta);
+    }
+
+    /// <summary>
+    /// Extracts GPS coordinates from a leading file header slice (e.g., first 128 KB streamed from an iPhone over USB).
+    /// Handles full/truncated JPEG, HEIC/HEIF (scanning for embedded "Exif\0\0" + TIFF header), and QuickTime ISO 6709 tags.
+    /// </summary>
+    public (double? Latitude, double? Longitude) TryExtractGpsFromHeaderBytes(ReadOnlySpan<byte> headerBytes)
+    {
+        if (headerBytes.Length < 16) return (null, null);
+
+        // 1. Direct EXIF/TIFF block scan: works reliably even on truncated HEIC & JPEG headers!
+        var exifMatch = TryExtractGpsFromEmbeddedExifTiff(headerBytes);
+        if (exifMatch.Latitude.HasValue && exifMatch.Longitude.HasValue)
+        {
+            return exifMatch;
+        }
+
+        // 2. Full MetadataExtractor stream parse (covers complete thumbnails, PNG eXIf, QuickTime, etc.)
+        try
+        {
+            using var ms = new MemoryStream(headerBytes.ToArray(), writable: false);
+            var dirs = ImageMetadataReader.ReadMetadata(ms);
+            var gps = dirs.OfType<GpsDirectory>().FirstOrDefault();
+            if (gps?.GetGeoLocation() is { IsZero: false } geo)
+            {
+                return (geo.Latitude, geo.Longitude);
+            }
+
+            // Check QuickTime ISO 6709 GPS string (e.g. "+37.7749-122.4194+012.34/")
+            foreach (var dir in dirs)
+            {
+                foreach (var tag in dir.Tags)
+                {
+                    if (tag.Name.Contains("GPS", StringComparison.OrdinalIgnoreCase) ||
+                        tag.Name.Contains("Location", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var parsed = TryParseIso6709(tag.Description);
+                        if (parsed.Latitude.HasValue) return parsed;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Truncated payloads may throw after EXIF; fall through to ISO 6709 text scan
+        }
+
+        // 3. Raw ISO 6709 scan (e.g. iPhone .MOV/MP4 ©xyz atom)
+        try
+        {
+            var ascii = Encoding.Latin1.GetString(headerBytes);
+            var iso = TryParseIso6709(ascii);
+            if (iso.Latitude.HasValue) return iso;
+        }
+        catch { }
+
+        return (null, null);
+    }
+
+    private static (double? Latitude, double? Longitude) TryExtractGpsFromEmbeddedExifTiff(ReadOnlySpan<byte> data)
+    {
+        ReadOnlySpan<byte> exifSig = "Exif\0\0"u8;
+        var searchOffset = 0;
+
+        while (searchOffset < data.Length - 14)
+        {
+            var idx = data[searchOffset..].IndexOf(exifSig);
+            if (idx < 0) break;
+
+            var tiffStart = searchOffset + idx + 6;
+            if (tiffStart + 8 <= data.Length)
+            {
+                var isLittle = data[tiffStart] == (byte)'I' && data[tiffStart + 1] == (byte)'I' && data[tiffStart + 2] == 42 && data[tiffStart + 3] == 0;
+                var isBig = data[tiffStart] == (byte)'M' && data[tiffStart + 1] == (byte)'M' && data[tiffStart + 2] == 0 && data[tiffStart + 3] == 42;
+                if (isLittle || isBig)
+                {
+                    try
+                    {
+                        var slice = data[tiffStart..].ToArray();
+                        var dirs = new ExifReader().Extract(new ByteArrayReader(slice), 0);
+                        var gps = dirs.OfType<GpsDirectory>().FirstOrDefault();
+                        if (gps?.GetGeoLocation() is { IsZero: false } geo)
+                        {
+                            return (geo.Latitude, geo.Longitude);
+                        }
+                    }
+                    catch
+                    {
+                        // Continue scanning if a secondary Exif header exists
+                    }
+                }
+            }
+
+            searchOffset = tiffStart;
+        }
+
+        return (null, null);
+    }
+
+    private static (double? Latitude, double? Longitude) TryParseIso6709(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return (null, null);
+        // Matches e.g. +37.7749-122.4194/ or +37.7749-122.4194+015.23/
+        var m = Regex.Match(text, @"([+-]\d{2}\.\d{3,})([+-]\d{3}\.\d{3,})(?:[+-]\d+\.\d+)?/");
+        if (m.Success &&
+            double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var lat) &&
+            double.TryParse(m.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var lon) &&
+            lat is >= -90 and <= 90 && lon is >= -180 and <= 180 &&
+            !(Math.Abs(lat) < 0.0001 && Math.Abs(lon) < 0.0001))
+        {
+            return (lat, lon);
+        }
+        return (null, null);
     }
 
     private static ExtractedMetadata MergeSidecarIfPresent(string filePath, ExtractedMetadata baseMeta)

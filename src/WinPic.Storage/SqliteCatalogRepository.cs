@@ -111,6 +111,22 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                     PRIMARY KEY (MediaId, TagId)
                 );
 
+                CREATE TABLE IF NOT EXISTS CalendarEvents (
+                    EventUid TEXT PRIMARY KEY,
+                    CalendarName TEXT NOT NULL DEFAULT '',
+                    Summary TEXT NOT NULL,
+                    Location TEXT NOT NULL DEFAULT '',
+                    StartUtcTicks INTEGER NOT NULL,
+                    EndUtcTicks INTEGER NOT NULL,
+                    IsAllDay INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS People (
+                    PersonId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    DisplayName TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    CentroidEmbedding BLOB NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_Folders_Parent ON Folders(ParentFolderId);
                 CREATE INDEX IF NOT EXISTS IX_Media_DateTaken ON MediaItems(DateTakenUtcTicks DESC, MediaId);
                 CREATE INDEX IF NOT EXISTS IX_Media_Folder_Date ON MediaItems(FolderId, DateTakenUtcTicks DESC);
@@ -120,7 +136,9 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                 CREATE INDEX IF NOT EXISTS IX_Media_DirtyMeta ON MediaItems(MetadataDirty) WHERE MetadataDirty = 1;
                 CREATE INDEX IF NOT EXISTS IX_Media_NtfsFileId ON MediaItems(NtfsFileId) WHERE NtfsFileId != 0;
                 CREATE INDEX IF NOT EXISTS IX_Media_FileSize_Name ON MediaItems(FileName, FileSize);
+                CREATE INDEX IF NOT EXISTS IX_Media_Geo ON MediaItems(Latitude, Longitude) WHERE Latitude IS NOT NULL AND Longitude IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS IX_MediaTags_Tag ON MediaTags(TagId, MediaId);
+                CREATE INDEX IF NOT EXISTS IX_Calendar_Range ON CalendarEvents(StartUtcTicks, EndUtcTicks);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS MediaSearchFts USING fts5(
                     FileName,
@@ -1383,6 +1401,278 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
         cmd.Parameters.AddWithValue("@size", fileSize);
         var obj = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
         return obj is not null;
+    }
+
+    public async Task UpsertCalendarEventsAsync(IReadOnlyList<CalendarEventItem> events, CancellationToken ct = default)
+    {
+        if (events.Count == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO CalendarEvents (EventUid, CalendarName, Summary, Location, StartUtcTicks, EndUtcTicks, IsAllDay)
+                VALUES (@uid, @cal, @sum, @loc, @start, @end, @allDay)
+                ON CONFLICT(EventUid) DO UPDATE SET
+                    CalendarName = excluded.CalendarName,
+                    Summary = excluded.Summary,
+                    Location = excluded.Location,
+                    StartUtcTicks = excluded.StartUtcTicks,
+                    EndUtcTicks = excluded.EndUtcTicks,
+                    IsAllDay = excluded.IsAllDay;
+                """;
+
+            var pUid = cmd.Parameters.Add("@uid", SqliteType.Text);
+            var pCal = cmd.Parameters.Add("@cal", SqliteType.Text);
+            var pSum = cmd.Parameters.Add("@sum", SqliteType.Text);
+            var pLoc = cmd.Parameters.Add("@loc", SqliteType.Text);
+            var pStart = cmd.Parameters.Add("@start", SqliteType.Integer);
+            var pEnd = cmd.Parameters.Add("@end", SqliteType.Integer);
+            var pAll = cmd.Parameters.Add("@allDay", SqliteType.Integer);
+            cmd.Prepare();
+
+            foreach (var ev in events)
+            {
+                pUid.Value = ev.EventUid;
+                pCal.Value = ev.CalendarName;
+                pSum.Value = ev.Summary;
+                pLoc.Value = ev.Location;
+                pStart.Value = ev.StartUtcTicks;
+                pEnd.Value = ev.EndUtcTicks;
+                pAll.Value = ev.IsAllDay ? 1 : 0;
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<CalendarEventItem>> QueryOverlappingCalendarEventsAsync(
+        long startUtcTicks,
+        long endUtcTicks,
+        CancellationToken ct = default)
+    {
+        // Include a 45-minute cushion around the photo group window for arrival/departure shots
+        var pad = TimeSpan.FromMinutes(45).Ticks;
+        var qStart = Math.Max(0, startUtcTicks - pad);
+        var qEnd = endUtcTicks + pad;
+
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT EventUid, CalendarName, Summary, Location, StartUtcTicks, EndUtcTicks, IsAllDay
+            FROM CalendarEvents
+            WHERE StartUtcTicks <= @qEnd AND EndUtcTicks >= @qStart
+            ORDER BY IsAllDay ASC, (EndUtcTicks - StartUtcTicks) ASC;
+            """;
+        cmd.Parameters.AddWithValue("@qStart", qStart);
+        cmd.Parameters.AddWithValue("@qEnd", qEnd);
+
+        var list = new List<CalendarEventItem>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(new CalendarEventItem(
+                r.GetString(0),
+                r.GetString(1),
+                r.GetString(2),
+                r.GetString(3),
+                r.GetInt64(4),
+                r.GetInt64(5),
+                r.GetInt32(6) != 0));
+        }
+        return list;
+    }
+
+    public async Task<int> GetCalendarEventCountAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM CalendarEvents;";
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+    }
+
+    public async Task<IReadOnlyList<NearbyMediaSummary>> QueryNearbyTaggedMediaAsync(
+        double latitude,
+        double longitude,
+        double radiusKm = 2.0,
+        CancellationToken ct = default)
+    {
+        // Fast bounding-box prefilter in degrees (~111 km per degree of latitude)
+        var latDelta = radiusKm / 111.0;
+        var lonDelta = radiusKm / Math.Max(15.0, 111.0 * Math.Cos(latitude * Math.PI / 180.0));
+
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT f.Name, m.LocationName,
+                   COALESCE((SELECT GROUP_CONCAT(t.Name, '|') FROM MediaTags mt JOIN Tags t ON t.TagId = mt.TagId WHERE mt.MediaId = m.MediaId), ''),
+                   COUNT(*) AS Cnt
+            FROM MediaItems m
+            JOIN Folders f ON f.FolderId = m.FolderId
+            WHERE m.Latitude BETWEEN @minLat AND @maxLat
+              AND m.Longitude BETWEEN @minLon AND @maxLon
+            GROUP BY f.Name, m.LocationName
+            ORDER BY Cnt DESC
+            LIMIT 10;
+            """;
+        cmd.Parameters.AddWithValue("@minLat", latitude - latDelta);
+        cmd.Parameters.AddWithValue("@maxLat", latitude + latDelta);
+        cmd.Parameters.AddWithValue("@minLon", longitude - lonDelta);
+        cmd.Parameters.AddWithValue("@maxLon", longitude + lonDelta);
+
+        var list = new List<NearbyMediaSummary>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var tagRaw = r.GetString(2);
+            var tags = string.IsNullOrEmpty(tagRaw)
+                ? []
+                : tagRaw.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            list.Add(new NearbyMediaSummary(r.GetString(0), r.GetString(1), tags, r.GetInt32(3)));
+        }
+        return list;
+    }
+
+    public async Task<IReadOnlyList<(string FolderName, IReadOnlyList<string> Tags)>> QueryHistoricalSameDayEventsAsync(
+        int month,
+        int day,
+        int excludeYear,
+        CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT f.Name, m.DateTakenUtcTicks,
+                   COALESCE((SELECT GROUP_CONCAT(t.Name, '|') FROM MediaTags mt JOIN Tags t ON t.TagId = mt.TagId WHERE mt.MediaId = m.MediaId), '')
+            FROM MediaItems m
+            JOIN Folders f ON f.FolderId = m.FolderId
+            WHERE m.DateTakenUtcTicks > 0
+            ORDER BY m.DateTakenUtcTicks DESC
+            LIMIT 4000;
+            """;
+
+        var matched = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var dt = new DateTimeOffset(r.GetInt64(1), TimeSpan.Zero).ToLocalTime();
+            if (dt.Month == month && dt.Day == day && dt.Year != excludeYear)
+            {
+                var folder = r.GetString(0);
+                if (!matched.TryGetValue(folder, out var tagSet))
+                {
+                    tagSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    matched[folder] = tagSet;
+                }
+                var tagRaw = r.GetString(2);
+                if (!string.IsNullOrEmpty(tagRaw))
+                {
+                    foreach (var t in tagRaw.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        tagSet.Add(t);
+                    }
+                }
+            }
+        }
+
+        return matched.Select(kv => (kv.Key, (IReadOnlyList<string>)kv.Value.ToArray())).ToList();
+    }
+
+    public async Task<IReadOnlyList<(string TagName, int CoOccurrenceCount)>> QueryCoOccurringTagsAsync(
+        IReadOnlyList<string> seedTags,
+        int limit = 8,
+        CancellationToken ct = default)
+    {
+        if (seedTags.Count == 0) return [];
+
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        var paramNames = new List<string>(seedTags.Count);
+        for (var i = 0; i < seedTags.Count; i++)
+        {
+            var pn = $"@seed{i}";
+            paramNames.Add(pn);
+            cmd.Parameters.AddWithValue(pn, NormalizeTagPath(seedTags[i]));
+        }
+
+        var inClause = string.Join(',', paramNames);
+        cmd.CommandText = $"""
+            SELECT t2.Name, COUNT(*) AS Cnt
+            FROM MediaTags mt1
+            JOIN Tags t1 ON t1.TagId = mt1.TagId
+            JOIN MediaTags mt2 ON mt2.MediaId = mt1.MediaId AND mt2.TagId != mt1.TagId
+            JOIN Tags t2 ON t2.TagId = mt2.TagId
+            WHERE t1.Name IN ({inClause})
+              AND t2.Name NOT IN ({inClause})
+            GROUP BY t2.TagId, t2.Name
+            ORDER BY Cnt DESC
+            LIMIT @limit;
+            """;
+        cmd.Parameters.AddWithValue("@limit", limit);
+
+        var result = new List<(string, int)>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            result.Add((r.GetString(0), r.GetInt32(1)));
+        }
+        return result;
+    }
+
+    public async Task<IReadOnlyList<PersonEmbeddingRecord>> GetPeopleEmbeddingsAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT PersonId, DisplayName, CentroidEmbedding FROM People ORDER BY DisplayName ASC;";
+
+        var list = new List<PersonEmbeddingRecord>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var blob = (byte[])r[2];
+            if (blob.Length == 0 || blob.Length % sizeof(float) != 0) continue;
+            var floats = new float[blob.Length / sizeof(float)];
+            Buffer.BlockCopy(blob, 0, floats, 0, blob.Length);
+            list.Add(new PersonEmbeddingRecord(r.GetInt32(0), r.GetString(1), floats));
+        }
+        return list;
+    }
+
+    public async Task UpsertPersonEmbeddingAsync(string displayName, float[] centroidEmbedding, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(displayName) || centroidEmbedding.Length == 0) return;
+
+        var blob = new byte[centroidEmbedding.Length * sizeof(float)];
+        Buffer.BlockCopy(centroidEmbedding, 0, blob, 0, blob.Length);
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO People (DisplayName, CentroidEmbedding)
+                VALUES (@name, @emb)
+                ON CONFLICT(DisplayName) DO UPDATE SET CentroidEmbedding = excluded.CentroidEmbedding;
+                """;
+            cmd.Parameters.AddWithValue("@name", displayName.Trim());
+            cmd.Parameters.AddWithValue("@emb", blob);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
     }
 
     private static async Task AttachTagInternalAsync(

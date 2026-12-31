@@ -1,5 +1,11 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
+using WinPic.AI;
+using WinPic.AI.Calendar;
+using WinPic.AI.Geo;
+using WinPic.AI.Ollama;
+using WinPic.AI.Onnx;
+using WinPic.AI.Signals;
 using WinPic.App.ViewModels;
 using WinPic.Core.Abstractions;
 using WinPic.Core.Services;
@@ -59,6 +65,7 @@ public partial class App : Application
         var catalogDbPath = Path.Combine(appDataRoot, "catalog.db");
         var settingsPath = Path.Combine(appDataRoot, "settings.json");
         var cacheDir = Path.Combine(appDataRoot, "cache");
+        var modelsDir = Path.Combine(appDataRoot, "Models");
 
         services.AddSingleton<ISettingsService>(_ => new JsonSettingsService(settingsPath));
         services.AddSingleton<ICatalogRepository>(_ => new SqliteCatalogRepository(catalogDbPath));
@@ -76,6 +83,17 @@ public partial class App : Application
         services.AddSingleton<PortableDeviceService>();
         services.AddSingleton<BatchRenameService>();
         services.AddSingleton<MediaImportService>();
+
+        // Local AI & Smart Import Suggestions (ONNX DirectML + iCloud Calendar + Offline Geo + Optional Ollama VLM)
+        services.AddSingleton(_ => new OnnxModelManager(modelsDir));
+        services.AddSingleton(_ => new OfflineReverseGeocoder(modelsDir));
+        services.AddSingleton<HistoricalLibrarySignalProvider>();
+        services.AddSingleton<ICloudCalendarService>(sp => new ICloudCalendarService(sp.GetRequiredService<ICatalogRepository>(), appDataRoot));
+        services.AddSingleton<OnnxFaceRecognitionService>();
+        services.AddSingleton<OnnxClipVisionService>();
+        services.AddSingleton<OllamaVisionClient>();
+        services.AddSingleton<IImportSuggestionService, ImportSuggestionOrchestrator>();
+
         services.AddSingleton<MainViewModel>();
 
         return services.BuildServiceProvider();

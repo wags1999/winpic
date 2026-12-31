@@ -1,8 +1,14 @@
+using System.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Storage.Pickers;
+using WinPic.AI.Calendar;
+using WinPic.AI.Ollama;
+using WinPic.AI.Onnx;
 using WinPic.App.ViewModels;
+using WinPic.Core.Abstractions;
 using WinPic.Core.Models;
 
 namespace WinPic.App.Dialogs;
@@ -167,10 +173,15 @@ public static class Phase2Dialogs
         }
     }
 
-    public static async Task ShowSettingsDialogAsync(XamlRoot xamlRoot, MainViewModel vm)
+    public static async Task ShowSettingsDialogAsync(XamlRoot xamlRoot, MainViewModel vm, Window? owner = null)
     {
         var current = vm.SettingsService.Current;
+        var calendarService = App.Services.GetService<ICloudCalendarService>();
+        var onnxManager = App.Services.GetService<OnnxModelManager>();
+        var ollamaClient = App.Services.GetService<OllamaVisionClient>();
+        var catalogRepo = App.Services.GetService<ICatalogRepository>();
 
+        // --- Section 1: Metadata & Slideshow ---
         var policyCombo = new ComboBox { Header = "Metadata Write Policy", HorizontalAlignment = HorizontalAlignment.Stretch };
         policyCombo.Items.Add("Embedded in JPEG/HEIC/MP4 + .xmp Sidecars for RAW (Recommended)");
         policyCombo.Items.Add("Non-invasive .xmp Sidecar Files Only (Never Modify Media Bytes)");
@@ -201,27 +212,361 @@ public static class Phase2Dialogs
         var shuffleCheck = new CheckBox { Content = "Shuffle slideshow order by default", IsChecked = current.SlideshowShuffle };
         var loopCheck = new CheckBox { Content = "Loop slideshow continuously", IsChecked = current.SlideshowLoop };
 
-        var panel = new StackPanel { Spacing = 12, MinWidth = 460 };
+        // --- Section 2: Smart Import Suggestions & iCloud Calendar ---
+        var enableSuggestionsCheck = new CheckBox
+        {
+            Content = "Enable Smart Import suggestions (Calendar, GPS, Library History & Local AI)",
+            IsChecked = current.EnableSmartImportSuggestions
+        };
+
+        var appleIdBox = new TextBox
+        {
+            Header = "iCloud Apple ID (for CalDAV Calendar Sync)",
+            PlaceholderText = "name@icloud.com",
+            Text = current.ICloudAppleId ?? string.Empty
+        };
+
+        var hasSavedPwd = calendarService?.HasSavedICloudPassword() ?? false;
+        var appPasswordBox = new PasswordBox
+        {
+            Header = "iCloud App-Specific Password (DPAPI-encrypted on this PC)",
+            PlaceholderText = hasSavedPwd
+                ? "Saved securely — leave blank to keep existing password"
+                : "xxxx-xxxx-xxxx-xxxx (generate at account.apple.com)"
+        };
+
+        var clearPwdBtn = new HyperlinkButton
+        {
+            Content = "Clear saved password",
+            Padding = new Thickness(0),
+            Visibility = hasSavedPwd ? Visibility.Visible : Visibility.Collapsed
+        };
+
+        var icsSourceBox = new TextBox
+        {
+            Header = "Calendar .ics File or Subscribed URL (webcal:// or https://)",
+            PlaceholderText = "C:\\Path\\calendar.ics or webcal://p01-caldav.icloud.com/...",
+            Text = current.CalendarIcsSource ?? string.Empty,
+            Width = 370
+        };
+        var browseIcsBtn = new Button
+        {
+            Content = "Browse...",
+            VerticalAlignment = VerticalAlignment.Bottom,
+            IsEnabled = owner is not null
+        };
+        browseIcsBtn.Click += async (_, _) =>
+        {
+            if (owner is null) return;
+            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.DocumentsLibrary };
+            picker.FileTypeFilter.Add(".ics");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(owner));
+            var picked = await picker.PickSingleFileAsync();
+            if (picked is not null)
+            {
+                icsSourceBox.Text = picked.Path;
+            }
+        };
+
+        var icsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        icsRow.Children.Add(icsSourceBox);
+        icsRow.Children.Add(browseIcsBtn);
+
+        var calStatusText = new TextBlock
+        {
+            Text = "Checking cached calendar events...",
+            FontSize = 12,
+            Opacity = 0.8,
+            TextWrapping = TextWrapping.Wrap
+        };
+        var syncCalBtn = new Button { Content = "Sync Calendar Now" };
+
+        if (catalogRepo is not null)
+        {
+            try
+            {
+                var cachedCount = await catalogRepo.GetCalendarEventCountAsync();
+                calStatusText.Text = cachedCount > 0
+                    ? $"Local cache ready: {cachedCount:N0} calendar event(s) stored offline."
+                    : "No calendar events cached yet. Enter iCloud credentials or an .ics source and click Sync.";
+            }
+            catch
+            {
+                calStatusText.Text = "Calendar cache ready.";
+            }
+        }
+
+        clearPwdBtn.Click += (_, _) =>
+        {
+            calendarService?.SaveICloudPasswordEncrypted(string.Empty);
+            appPasswordBox.Password = string.Empty;
+            appPasswordBox.PlaceholderText = "xxxx-xxxx-xxxx-xxxx (generate at account.apple.com)";
+            clearPwdBtn.Visibility = Visibility.Collapsed;
+            calStatusText.Text = "Saved iCloud App-Specific Password removed.";
+        };
+
+        syncCalBtn.Click += async (_, _) =>
+        {
+            if (calendarService is null) return;
+            syncCalBtn.IsEnabled = false;
+            calStatusText.Text = "Syncing calendar events...";
+
+            try
+            {
+                var messages = new List<string>();
+                var appleId = appleIdBox.Text.Trim();
+                var typedPwd = appPasswordBox.Password.Trim();
+                if (!string.IsNullOrWhiteSpace(typedPwd))
+                {
+                    calendarService.SaveICloudPasswordEncrypted(typedPwd);
+                    clearPwdBtn.Visibility = Visibility.Visible;
+                }
+
+                var effectivePwd = !string.IsNullOrWhiteSpace(typedPwd)
+                    ? typedPwd
+                    : calendarService.TryLoadICloudPassword();
+
+                if (!string.IsNullOrWhiteSpace(appleId) && !string.IsNullOrWhiteSpace(effectivePwd))
+                {
+                    var (_, msg) = await calendarService.SyncFromICloudCalDavAsync(
+                        appleId,
+                        effectivePwd,
+                        string.IsNullOrWhiteSpace(current.ICloudCalDavServer) ? "https://caldav.icloud.com" : current.ICloudCalDavServer);
+                    messages.Add(msg);
+                }
+
+                var icsSrc = icsSourceBox.Text.Trim();
+                if (!string.IsNullOrWhiteSpace(icsSrc))
+                {
+                    var (_, msg) = await calendarService.SyncFromIcsSourceAsync(icsSrc);
+                    messages.Add(msg);
+                }
+
+                if (messages.Count == 0)
+                {
+                    calStatusText.Text = "Enter an iCloud Apple ID + App-Specific Password, or an .ics URL/file first.";
+                }
+                else
+                {
+                    var totalCached = catalogRepo is not null ? await catalogRepo.GetCalendarEventCountAsync() : 0;
+                    calStatusText.Text = $"{string.Join(" ", messages)} (Total cached: {totalCached:N0})";
+                }
+            }
+            catch (Exception ex)
+            {
+                calStatusText.Text = $"Calendar sync error: {ex.Message}";
+            }
+            finally
+            {
+                syncCalBtn.IsEnabled = true;
+            }
+        };
+
+        // --- Section 3: Local AI Models (ONNX DirectML + Optional Local Ollama VLM) ---
+        var enableOnnxCheck = new CheckBox
+        {
+            Content = "Enable Local ONNX AI (Face Recognition + CLIP Visual Tagging via DirectML GPU)",
+            IsChecked = current.EnableOnnxLocalAi
+        };
+
+        var onnxStatusText = new TextBlock
+        {
+            Text = onnxManager?.GetStatusSummary() ?? "ONNX Runtime unavailable",
+            FontSize = 12,
+            Opacity = 0.85,
+            TextWrapping = TextWrapping.Wrap
+        };
+
+        var onnxDownloadProgress = new ProgressBar
+        {
+            Minimum = 0,
+            Maximum = 100,
+            Visibility = Visibility.Collapsed
+        };
+
+        var downloadOnnxBtn = new Button { Content = "Download ONNX Models (~169 MB)" };
+        var openModelsDirBtn = new Button { Content = "Open Models Folder" };
+
+        if (onnxManager is not null && onnxManager.AreFaceModelsInstalled && onnxManager.AreClipModelsInstalled)
+        {
+            downloadOnnxBtn.Content = "All ONNX Models Installed ✓";
+            downloadOnnxBtn.IsEnabled = false;
+        }
+
+        openModelsDirBtn.Click += (_, _) =>
+        {
+            if (onnxManager is null) return;
+            try
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", onnxManager.ModelsDirectory) { UseShellExecute = true });
+            }
+            catch { }
+        };
+
+        using var downloadCts = new CancellationTokenSource();
+        downloadOnnxBtn.Click += async (_, _) =>
+        {
+            if (onnxManager is null) return;
+            downloadOnnxBtn.IsEnabled = false;
+            onnxDownloadProgress.Visibility = Visibility.Visible;
+            onnxDownloadProgress.Value = 0;
+            onnxStatusText.Text = "Downloading local ONNX models...";
+
+            try
+            {
+                var progress = new Progress<(string ModelName, double Percent)>(p =>
+                {
+                    onnxDownloadProgress.Value = p.Percent;
+                    onnxStatusText.Text = $"Downloading {p.ModelName}... {p.Percent:F0}%";
+                });
+                await onnxManager.DownloadAllMissingModelsAsync(progress, downloadCts.Token);
+                onnxStatusText.Text = onnxManager.GetStatusSummary();
+                downloadOnnxBtn.Content = "All ONNX Models Installed ✓";
+            }
+            catch (OperationCanceledException)
+            {
+                onnxStatusText.Text = "Download cancelled.";
+                downloadOnnxBtn.IsEnabled = true;
+            }
+            catch (Exception ex)
+            {
+                onnxStatusText.Text = $"Download error: {ex.Message}";
+                downloadOnnxBtn.IsEnabled = true;
+            }
+            finally
+            {
+                onnxDownloadProgress.Visibility = Visibility.Collapsed;
+            }
+        };
+
+        var onnxBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        onnxBtnRow.Children.Add(downloadOnnxBtn);
+        onnxBtnRow.Children.Add(openModelsDirBtn);
+
+        var enableOllamaCheck = new CheckBox
+        {
+            Content = "Enable Optional Local Ollama VLM (natural event names & scene tags)",
+            IsChecked = current.EnableOllamaVlm
+        };
+
+        var ollamaEndpointBox = new TextBox
+        {
+            Header = "Ollama Local Endpoint",
+            Text = string.IsNullOrWhiteSpace(current.OllamaEndpoint) ? "http://localhost:11434" : current.OllamaEndpoint,
+            PlaceholderText = "http://localhost:11434"
+        };
+
+        var ollamaModelCombo = new ComboBox
+        {
+            Header = "Ollama Vision Model",
+            IsEditable = true,
+            Width = 300
+        };
+        var defaultModels = new[] { "gemma3:4b", "qwen2.5vl:3b", "llama3.2-vision:11b", "llava" };
+        foreach (var m in defaultModels) ollamaModelCombo.Items.Add(m);
+        var currentOllamaModel = string.IsNullOrWhiteSpace(current.OllamaModel) ? "gemma3:4b" : current.OllamaModel;
+        if (!defaultModels.Contains(currentOllamaModel, StringComparer.OrdinalIgnoreCase))
+        {
+            ollamaModelCombo.Items.Add(currentOllamaModel);
+        }
+        ollamaModelCombo.Text = currentOllamaModel;
+
+        var testOllamaBtn = new Button { Content = "Test & List Models", VerticalAlignment = VerticalAlignment.Bottom };
+        var ollamaStatusText = new TextBlock
+        {
+            Text = "Runs 100% locally via Ollama (no cloud API keys or uploads).",
+            FontSize = 12,
+            Opacity = 0.75,
+            TextWrapping = TextWrapping.Wrap
+        };
+
+        testOllamaBtn.Click += async (_, _) =>
+        {
+            if (ollamaClient is null) return;
+            testOllamaBtn.IsEnabled = false;
+            ollamaStatusText.Text = "Connecting to local Ollama...";
+            try
+            {
+                var (connected, models, message) = await ollamaClient.TestConnectionAndListModelsAsync(ollamaEndpointBox.Text.Trim());
+                ollamaStatusText.Text = message;
+                if (connected && models.Count > 0)
+                {
+                    var prev = ollamaModelCombo.Text;
+                    ollamaModelCombo.Items.Clear();
+                    foreach (var m in models) ollamaModelCombo.Items.Add(m);
+                    ollamaModelCombo.Text = models.Contains(prev, StringComparer.OrdinalIgnoreCase) ? prev : models[0];
+                }
+            }
+            finally
+            {
+                testOllamaBtn.IsEnabled = true;
+            }
+        };
+
+        var ollamaModelRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        ollamaModelRow.Children.Add(ollamaModelCombo);
+        ollamaModelRow.Children.Add(testOllamaBtn);
+
+        // --- Compose scrollable Settings content ---
+        var panel = new StackPanel { Spacing = 10, MinWidth = 480 };
+        panel.Children.Add(new TextBlock { Text = "Metadata & Slideshow", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 14 });
         panel.Children.Add(policyCombo);
         panel.Children.Add(preserveModCheck);
-        panel.Children.Add(new Border { Height = 1, Background = new SolidColorBrush(Microsoft.UI.Colors.Gray) { Opacity = 0.25 } });
         panel.Children.Add(themeCombo);
         panel.Children.Add(intervalBox);
         panel.Children.Add(shuffleCheck);
         panel.Children.Add(loopCheck);
 
+        panel.Children.Add(new Border { Height = 1, Margin = new Thickness(0, 4, 0, 4), Background = new SolidColorBrush(Microsoft.UI.Colors.Gray) { Opacity = 0.25 } });
+        panel.Children.Add(new TextBlock { Text = "Smart Import Suggestions & iCloud Calendar", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 14 });
+        panel.Children.Add(enableSuggestionsCheck);
+        panel.Children.Add(appleIdBox);
+        panel.Children.Add(appPasswordBox);
+        panel.Children.Add(clearPwdBtn);
+        panel.Children.Add(icsRow);
+        panel.Children.Add(syncCalBtn);
+        panel.Children.Add(calStatusText);
+
+        panel.Children.Add(new Border { Height = 1, Margin = new Thickness(0, 4, 0, 4), Background = new SolidColorBrush(Microsoft.UI.Colors.Gray) { Opacity = 0.25 } });
+        panel.Children.Add(new TextBlock { Text = "Local AI (ONNX DirectML + Optional Ollama VLM)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 14 });
+        panel.Children.Add(enableOnnxCheck);
+        panel.Children.Add(onnxStatusText);
+        panel.Children.Add(onnxBtnRow);
+        panel.Children.Add(onnxDownloadProgress);
+        panel.Children.Add(enableOllamaCheck);
+        panel.Children.Add(ollamaEndpointBox);
+        panel.Children.Add(ollamaModelRow);
+        panel.Children.Add(ollamaStatusText);
+
+        var scrollHost = new ScrollViewer
+        {
+            Content = panel,
+            MaxHeight = 540,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Padding = new Thickness(0, 0, 12, 0)
+        };
+
         var dialog = new ContentDialog
         {
             Title = "WinPic Settings",
-            Content = panel,
+            Content = scrollHost,
             PrimaryButtonText = "Save",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = xamlRoot
         };
 
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        var dialogResult = await dialog.ShowAsync();
+        downloadCts.Cancel();
+
+        if (dialogResult == ContentDialogResult.Primary)
         {
+            var typedPwd = appPasswordBox.Password.Trim();
+            if (!string.IsNullOrWhiteSpace(typedPwd))
+            {
+                calendarService?.SaveICloudPasswordEncrypted(typedPwd);
+            }
+
             var updated = new AppSettings
             {
                 MetadataWritePolicy = (MetadataWritePolicy)Math.Clamp(policyCombo.SelectedIndex, 0, 2),
@@ -229,7 +574,15 @@ public static class Phase2Dialogs
                 SlideshowTheme = (SlideshowTheme)Math.Clamp(themeCombo.SelectedIndex, 0, 2),
                 SlideshowIntervalSeconds = double.IsNaN(intervalBox.Value) ? 5 : Math.Clamp((int)intervalBox.Value, 2, 60),
                 SlideshowShuffle = shuffleCheck.IsChecked ?? false,
-                SlideshowLoop = loopCheck.IsChecked ?? true
+                SlideshowLoop = loopCheck.IsChecked ?? true,
+                EnableSmartImportSuggestions = enableSuggestionsCheck.IsChecked ?? true,
+                ICloudAppleId = appleIdBox.Text.Trim(),
+                ICloudCalDavServer = string.IsNullOrWhiteSpace(current.ICloudCalDavServer) ? "https://caldav.icloud.com" : current.ICloudCalDavServer,
+                CalendarIcsSource = icsSourceBox.Text.Trim(),
+                EnableOnnxLocalAi = enableOnnxCheck.IsChecked ?? true,
+                EnableOllamaVlm = enableOllamaCheck.IsChecked ?? false,
+                OllamaEndpoint = string.IsNullOrWhiteSpace(ollamaEndpointBox.Text) ? "http://localhost:11434" : ollamaEndpointBox.Text.Trim(),
+                OllamaModel = string.IsNullOrWhiteSpace(ollamaModelCombo.Text) ? "gemma3:4b" : ollamaModelCombo.Text.Trim()
             };
             await vm.SettingsService.SaveAsync(updated);
             vm.StatusText = "Settings saved.";

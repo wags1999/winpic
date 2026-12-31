@@ -53,6 +53,12 @@ public sealed class MediaImportService
         return await session.TryReadThumbnailBytesAsync(objectId, ct).ConfigureAwait(false);
     }
 
+    public async Task<byte[]?> TryReadPortableHeaderAsync(IDisposable? sessionObj, string objectId, int maxBytes = 131072, CancellationToken ct = default)
+    {
+        if (!OperatingSystem.IsWindows() || sessionObj is not PortableDeviceSession session) return null;
+        return await session.TryReadObjectHeaderBytesAsync(objectId, maxBytes, ct).ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<ImportFileCandidate>> DiscoverDeviceCandidatesAsync(
         string deviceId,
         IProgress<string>? scanProgress = null,

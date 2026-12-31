@@ -36,7 +36,11 @@ public sealed partial class ImportWindow : Window
 
     private readonly MainViewModel _vm;
     private readonly IImageDecoder _imageDecoder;
+    private readonly IImportSuggestionService? _suggestionService;
     private readonly BoundedLruCache<string, byte[]> _thumbBytesCache = new(64L * 1024 * 1024);
+    private readonly BoundedLruCache<string, byte[]> _headerBytesCache = new(16L * 1024 * 1024);
+    private readonly Dictionary<ImportSessionGroup, ImportGroupSuggestions> _suggestionsCache = new();
+    private readonly Dictionary<ImportSessionGroup, Action<ImportGroupSuggestions>> _activeSuggestionRenderers = new();
 
     private IReadOnlyList<PortableDeviceInfo> _connectedDevices = [];
     private IReadOnlyList<ImportFileCandidate> _allCandidates = [];
@@ -45,6 +49,7 @@ public sealed partial class ImportWindow : Window
     private string? _activePortableDeviceId;
 
     private CancellationTokenSource? _scanCts;
+    private CancellationTokenSource? _suggestionsCts;
     private CancellationTokenSource? _importCts;
     private bool _isImporting;
 
@@ -56,10 +61,11 @@ public sealed partial class ImportWindow : Window
     private bool _autoRotatePhotos = true;
     private bool _deleteFromDeviceAfterImport;
 
-    public ImportWindow(MainViewModel viewModel, IImageDecoder imageDecoder)
+    public ImportWindow(MainViewModel viewModel, IImageDecoder imageDecoder, IImportSuggestionService? suggestionService = null)
     {
         _vm = viewModel;
         _imageDecoder = imageDecoder;
+        _suggestionService = suggestionService;
         InitializeComponent();
 
         SystemBackdrop = new MicaBackdrop();
@@ -140,6 +146,10 @@ public sealed partial class ImportWindow : Window
 
         ReleasePortableSession();
         _thumbBytesCache.Clear();
+        _headerBytesCache.Clear();
+        _suggestionsCache.Clear();
+        _activeSuggestionRenderers.Clear();
+        CancelSuggestionsBatch();
 
         var isDevice = SourceModeCombo.SelectedIndex == 0;
         string sourceLabel;
@@ -217,24 +227,32 @@ public sealed partial class ImportWindow : Window
         var (gap, label) = GapPresets[idx];
         GroupGapLabel.Text = label;
 
+        _suggestionsCache.Clear();
         _groups = MediaImportService.GroupCandidatesByGap(_allCandidates, gap, newestFirst: true);
-        RefreshGroupsListView();
+        RefreshGroupsListView(restartSuggestions: true);
     }
 
-    private void RefreshGroupsListView()
+    private void RefreshGroupsListView(bool restartSuggestions = false)
     {
+        _activeSuggestionRenderers.Clear();
         GroupsListView.ItemsSource = null;
 
         if (_groups.Count == 0)
         {
             EmptyScanHint.Visibility = Visibility.Visible;
             GroupsListView.Visibility = Visibility.Collapsed;
+            CancelSuggestionsBatch();
         }
         else
         {
             EmptyScanHint.Visibility = Visibility.Collapsed;
             GroupsListView.Visibility = Visibility.Visible;
             GroupsListView.ItemsSource = _groups.ToList();
+
+            if (restartSuggestions)
+            {
+                StartBatchSuggestionsGeneration();
+            }
         }
 
         UpdateSelectionSummary();
@@ -245,6 +263,10 @@ public sealed partial class ImportWindow : Window
         var selectedItems = _groups.Sum(g => g.SelectedCount);
         var selectedGroups = _groups.Count(g => g.SelectedCount > 0);
         var totalItems = _allCandidates.Count;
+        var hasGroups = _groups.Count > 0;
+
+        ExpandAllBtn.IsEnabled = hasGroups;
+        CollapseAllBtn.IsEnabled = hasGroups;
 
         if (totalItems == 0)
         {
@@ -260,9 +282,6 @@ public sealed partial class ImportWindow : Window
         if (selectedItems == 0) SelectAllCheckBox.IsChecked = false;
         else if (selectedItems == totalItems) SelectAllCheckBox.IsChecked = true;
         else SelectAllCheckBox.IsChecked = null;
-
-        var anyExpanded = _groups.Any(g => g.IsExpanded);
-        ExpandCollapseAllBtn.Content = anyExpanded ? "Collapse all" : "Expand all";
     }
 
     private void OnGroupGapSliderChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
@@ -288,15 +307,24 @@ public sealed partial class ImportWindow : Window
         RefreshGroupsListView();
     }
 
-    private void OnExpandCollapseAllClicked(object sender, RoutedEventArgs e)
+    private void OnExpandAllClicked(object sender, RoutedEventArgs e)
     {
         if (_groups.Count == 0) return;
-        var anyExpanded = _groups.Any(g => g.IsExpanded);
         foreach (var g in _groups)
         {
-            g.IsExpanded = !anyExpanded;
+            g.IsExpanded = true;
         }
-        RefreshGroupsListView();
+        RefreshGroupsListView(restartSuggestions: false);
+    }
+
+    private void OnCollapseAllClicked(object sender, RoutedEventArgs e)
+    {
+        if (_groups.Count == 0) return;
+        foreach (var g in _groups)
+        {
+            g.IsExpanded = false;
+        }
+        RefreshGroupsListView(restartSuggestions: false);
     }
 
     private void OnGroupContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
@@ -423,9 +451,157 @@ public sealed partial class ImportWindow : Window
         };
         tagsRow.Children.Add(tagsBox);
 
+        // 3b. Name Suggestions (directly under the Name field) + per-group Working Indicator
+        var nameSuggestionsHost = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            Margin = new Thickness(20, 2, 0, 2),
+            Visibility = Visibility.Collapsed
+        };
+
+        // 3c. Tag Suggestions (directly under the Tags field, wrapping cleanly across rows)
+        var tagSuggestionsHost = new StackPanel
+        {
+            Spacing = 4,
+            Margin = new Thickness(20, 2, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+
         infoStack.Children.Add(nameRow);
+        infoStack.Children.Add(nameSuggestionsHost);
         infoStack.Children.Add(dateText);
         infoStack.Children.Add(tagsRow);
+        infoStack.Children.Add(tagSuggestionsHost);
+
+        void ShowGroupWorkingIndicator()
+        {
+            nameSuggestionsHost.Children.Clear();
+            nameSuggestionsHost.Visibility = Visibility.Visible;
+            nameSuggestionsHost.Children.Add(new ProgressRing
+            {
+                Width = 12,
+                Height = 12,
+                IsActive = true,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            nameSuggestionsHost.Children.Add(new TextBlock
+            {
+                Text = "Generating suggestions...",
+                FontSize = 11,
+                Opacity = 0.65,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            tagSuggestionsHost.Children.Clear();
+            tagSuggestionsHost.Visibility = Visibility.Collapsed;
+        }
+
+        void RenderSuggestions(ImportGroupSuggestions s)
+        {
+            // Render Name suggestions directly under the Name field
+            nameSuggestionsHost.Children.Clear();
+            if (s.NameSuggestions.Count > 0)
+            {
+                nameSuggestionsHost.Visibility = Visibility.Visible;
+                nameSuggestionsHost.Children.Add(new TextBlock
+                {
+                    Text = "Suggested names:",
+                    FontSize = 11,
+                    Opacity = 0.65,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+
+                foreach (var nameChip in s.NameSuggestions.Take(4))
+                {
+                    var chip = nameChip;
+                    var btn = new Button
+                    {
+                        Content = chip.DisplayLabel,
+                        FontSize = 11,
+                        Padding = new Thickness(7, 2, 7, 2)
+                    };
+                    ToolTipService.SetToolTip(btn, $"Set group name to \"{chip.Text}\"" + (string.IsNullOrEmpty(chip.Reason) ? "" : $"\n({chip.Reason})"));
+                    btn.Click += (_, _) =>
+                    {
+                        nameBox.Text = chip.Text;
+                        group.CustomName = chip.Text;
+                    };
+                    nameSuggestionsHost.Children.Add(btn);
+                }
+            }
+            else
+            {
+                nameSuggestionsHost.Visibility = Visibility.Collapsed;
+            }
+
+            // Render Tag suggestions directly under the Tags field (wrapped neatly in rows of up to 4 chips)
+            tagSuggestionsHost.Children.Clear();
+            if (s.TagSuggestions.Count > 0)
+            {
+                tagSuggestionsHost.Visibility = Visibility.Visible;
+                const int chipsPerRow = 4;
+                var tagsToShow = s.TagSuggestions.Take(8).ToList();
+
+                for (var r = 0; r < tagsToShow.Count; r += chipsPerRow)
+                {
+                    var chipRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                    if (r == 0)
+                    {
+                        chipRow.Children.Add(new TextBlock
+                        {
+                            Text = "Suggested tags:",
+                            FontSize = 11,
+                            Opacity = 0.65,
+                            VerticalAlignment = VerticalAlignment.Center
+                        });
+                    }
+
+                    foreach (var tagChip in tagsToShow.Skip(r).Take(chipsPerRow))
+                    {
+                        var chip = tagChip;
+                        var btn = new Button
+                        {
+                            Content = $"+ {chip.DisplayLabel}",
+                            FontSize = 11,
+                            Padding = new Thickness(7, 2, 7, 2)
+                        };
+                        ToolTipService.SetToolTip(btn, $"Add tag \"{chip.Text}\"" + (string.IsNullOrEmpty(chip.Reason) ? "" : $"\n({chip.Reason})"));
+                        btn.Click += (_, _) =>
+                        {
+                            var currentTags = group.TagsText.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                            if (!currentTags.Contains(chip.Text, StringComparer.OrdinalIgnoreCase))
+                            {
+                                var updated = string.IsNullOrWhiteSpace(group.TagsText)
+                                    ? chip.Text
+                                    : $"{group.TagsText.TrimEnd(' ', ',', ';')}, {chip.Text}";
+                                tagsBox.Text = updated;
+                                group.TagsText = updated;
+                            }
+                        };
+                        chipRow.Children.Add(btn);
+                    }
+
+                    tagSuggestionsHost.Children.Add(chipRow);
+                }
+            }
+            else
+            {
+                tagSuggestionsHost.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        if (_suggestionService is not null && _vm.SettingsService.Current.EnableSmartImportSuggestions)
+        {
+            _activeSuggestionRenderers[group] = RenderSuggestions;
+            if (_suggestionsCache.TryGetValue(group, out var cachedSuggestions))
+            {
+                RenderSuggestions(cachedSuggestions);
+            }
+            else
+            {
+                ShowGroupWorkingIndicator();
+            }
+        }
 
         // 4. Right Controls (Merge with above + View all N items / Expand chevron)
         var rightStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
@@ -442,7 +618,8 @@ public sealed partial class ImportWindow : Window
             {
                 if (MediaImportService.MergeWithPreviousGroup(_groups, groupIndex))
                 {
-                    RefreshGroupsListView();
+                    _suggestionsCache.Remove(_groups[Math.Max(0, groupIndex - 1)]);
+                    RefreshGroupsListView(restartSuggestions: true);
                 }
             };
             rightStack.Children.Add(mergeBtn);
@@ -509,7 +686,8 @@ public sealed partial class ImportWindow : Window
                 {
                     if (MediaImportService.SplitGroupAt(_groups, groupIndex, splitIdx))
                     {
-                        RefreshGroupsListView();
+                        _suggestionsCache.Remove(group);
+                        RefreshGroupsListView(restartSuggestions: true);
                     }
                 };
                 activeTiles.Add(tile);
@@ -627,6 +805,154 @@ public sealed partial class ImportWindow : Window
         return normalized;
     }
 
+    private async Task<byte[]?> LoadHeaderBytesAsync(ImportFileCandidate candidate, CancellationToken ct)
+    {
+        if (_headerBytesCache.TryGet(candidate.SourcePath, out var cached))
+        {
+            return cached;
+        }
+
+        byte[]? header = null;
+        if (!string.IsNullOrEmpty(candidate.PortableDeviceId) && !string.IsNullOrEmpty(candidate.PortableObjectId))
+        {
+            if (_activePortableSession is not null && string.Equals(_activePortableDeviceId, candidate.PortableDeviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                header = await _vm.ImportService.TryReadPortableHeaderAsync(_activePortableSession, candidate.PortableObjectId, 131072, ct).ConfigureAwait(false);
+            }
+        }
+
+        if (header is { Length: > 0 })
+        {
+            _headerBytesCache.Set(candidate.SourcePath, header, header.Length);
+        }
+        return header;
+    }
+
+    private void CancelSuggestionsBatch()
+    {
+        _suggestionsCts?.Cancel();
+        _suggestionsCts?.Dispose();
+        _suggestionsCts = null;
+        SuggestionsBanner.Visibility = Visibility.Collapsed;
+        SuggestionsBannerRing.IsActive = false;
+        SuggestionsBannerRing.Visibility = Visibility.Collapsed;
+        SuggestionsBannerDoneIcon.Visibility = Visibility.Collapsed;
+    }
+
+    private void StartBatchSuggestionsGeneration()
+    {
+        CancelSuggestionsBatch();
+
+        if (_suggestionService is null || !_vm.SettingsService.Current.EnableSmartImportSuggestions || _groups.Count == 0)
+        {
+            return;
+        }
+
+        var groupsSnapshot = _groups.ToList();
+        var total = groupsSnapshot.Count;
+        var initialDone = groupsSnapshot.Count(g => _suggestionsCache.ContainsKey(g));
+
+        SuggestionsBanner.Visibility = Visibility.Visible;
+        if (initialDone >= total)
+        {
+            SuggestionsBannerRing.IsActive = false;
+            SuggestionsBannerRing.Visibility = Visibility.Collapsed;
+            SuggestionsBannerDoneIcon.Visibility = Visibility.Visible;
+            SuggestionsBannerText.Text = $"Suggestions ready ({total:N0} {(total == 1 ? "group" : "groups")})";
+            return;
+        }
+
+        SuggestionsBannerDoneIcon.Visibility = Visibility.Collapsed;
+        SuggestionsBannerRing.Visibility = Visibility.Visible;
+        SuggestionsBannerRing.IsActive = true;
+        SuggestionsBannerText.Text = $"Generating suggestions ({initialDone:N0} of {total:N0} {(total == 1 ? "group" : "groups")})...";
+
+        _suggestionsCts = new CancellationTokenSource();
+        var ct = _suggestionsCts.Token;
+        var pending = groupsSnapshot.Where(g => !_suggestionsCache.ContainsKey(g)).ToList();
+
+        _ = Task.Run(async () =>
+        {
+            var completed = initialDone;
+            using var gate = new SemaphoreSlim(2, 2);
+
+            var tasks = pending.Select(async group =>
+            {
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    ImportGroupSuggestions result;
+                    try
+                    {
+                        result = await _suggestionService.GenerateSuggestionsAsync(
+                            group,
+                            LoadAutoRotatedThumbnailBytesAsync,
+                            ct,
+                            LoadHeaderBytesAsync).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        result = new ImportGroupSuggestions([], []);
+                    }
+
+                    var nowDone = Interlocked.Increment(ref completed);
+                    DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                    {
+                        if (ct.IsCancellationRequested) return;
+
+                        _suggestionsCache[group] = result;
+                        if (_activeSuggestionRenderers.TryGetValue(group, out var renderer))
+                        {
+                            renderer(result);
+                        }
+
+                        if (nowDone >= total)
+                        {
+                            SuggestionsBannerRing.IsActive = false;
+                            SuggestionsBannerRing.Visibility = Visibility.Collapsed;
+                            SuggestionsBannerDoneIcon.Visibility = Visibility.Visible;
+                            SuggestionsBannerText.Text = $"Suggestions ready ({total:N0} {(total == 1 ? "group" : "groups")})";
+                        }
+                        else
+                        {
+                            SuggestionsBannerText.Text = $"Generating suggestions ({nowDone:N0} of {total:N0} {(total == 1 ? "group" : "groups")})...";
+                        }
+                    });
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            }).ToArray();
+
+            try
+            {
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, ct);
+    }
+
+    private async void OnAiCalendarSetupClicked(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await WinPic.App.Dialogs.Phase2Dialogs.ShowSettingsDialogAsync(RootGrid.XamlRoot, _vm, this);
+            _suggestionsCache.Clear();
+            if (_groups.Count > 0)
+            {
+                RefreshGroupsListView(restartSuggestions: true);
+            }
+        }
+        catch { }
+    }
+
     private async void OnMoreOptionsClicked(object sender, RoutedEventArgs e)
     {
         var destBox = new TextBox { Text = _destinationRoot, Width = 310 };
@@ -724,7 +1050,8 @@ public sealed partial class ImportWindow : Window
     {
         if (_isImporting || _groups.Count == 0) return;
 
-        // Release preview USB session cleanly before ExecuteImportAsync opens its streaming transfer session
+        // Stop background suggestions & release preview USB session cleanly before ExecuteImportAsync opens its transfer session
+        CancelSuggestionsBatch();
         ReleasePortableSession();
 
         _isImporting = true;
@@ -808,9 +1135,12 @@ public sealed partial class ImportWindow : Window
     {
         _scanCts?.Cancel();
         _scanCts?.Dispose();
+        _suggestionsCts?.Cancel();
+        _suggestionsCts?.Dispose();
         _importCts?.Cancel();
         _importCts?.Dispose();
         ReleasePortableSession();
         _thumbBytesCache.Dispose();
+        _headerBytesCache.Dispose();
     }
 }

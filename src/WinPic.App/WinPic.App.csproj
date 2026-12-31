@@ -19,6 +19,7 @@
     <ProjectReference Include="..\WinPic.Metadata\WinPic.Metadata.csproj" />
     <ProjectReference Include="..\WinPic.Imaging\WinPic.Imaging.csproj" />
     <ProjectReference Include="..\WinPic.Video\WinPic.Video.csproj" />
+    <ProjectReference Include="..\WinPic.AI\WinPic.AI.csproj" />
   </ItemGroup>
 
   <ItemGroup>

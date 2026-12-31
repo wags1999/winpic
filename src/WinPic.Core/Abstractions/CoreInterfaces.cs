@@ -53,6 +53,25 @@ public interface ICatalogRepository
     Task<int> GetDirtyMetadataCountAsync(CancellationToken ct = default);
     Task MarkMetadataSyncedAsync(int mediaId, long? updatedFileModifiedUtcTicks, CancellationToken ct = default);
     Task<bool> HasMatchingFileAsync(string fileName, long fileSize, CancellationToken ct = default);
+
+    // Smart Import Suggestion Signals (Calendar, People Embeddings, Historical Geo/Date/Tag Co-Occurrence)
+    Task UpsertCalendarEventsAsync(IReadOnlyList<CalendarEventItem> events, CancellationToken ct = default);
+    Task<IReadOnlyList<CalendarEventItem>> QueryOverlappingCalendarEventsAsync(long startUtcTicks, long endUtcTicks, CancellationToken ct = default);
+    Task<int> GetCalendarEventCountAsync(CancellationToken ct = default);
+    Task<IReadOnlyList<NearbyMediaSummary>> QueryNearbyTaggedMediaAsync(double latitude, double longitude, double radiusKm = 2.0, CancellationToken ct = default);
+    Task<IReadOnlyList<(string FolderName, IReadOnlyList<string> Tags)>> QueryHistoricalSameDayEventsAsync(int month, int day, int excludeYear, CancellationToken ct = default);
+    Task<IReadOnlyList<(string TagName, int CoOccurrenceCount)>> QueryCoOccurringTagsAsync(IReadOnlyList<string> seedTags, int limit = 8, CancellationToken ct = default);
+    Task<IReadOnlyList<PersonEmbeddingRecord>> GetPeopleEmbeddingsAsync(CancellationToken ct = default);
+    Task UpsertPersonEmbeddingAsync(string displayName, float[] centroidEmbedding, CancellationToken ct = default);
+}
+
+public interface IImportSuggestionService
+{
+    Task<ImportGroupSuggestions> GenerateSuggestionsAsync(
+        ImportSessionGroup group,
+        Func<ImportFileCandidate, CancellationToken, Task<byte[]?>> thumbnailLoader,
+        CancellationToken ct = default,
+        Func<ImportFileCandidate, CancellationToken, Task<byte[]?>>? headerLoader = null);
 }
 
 public interface IMetadataWriter
@@ -92,6 +111,7 @@ public interface IThumbnailCacheStore : IDisposable
 public interface IMetadataReader
 {
     Task<ExtractedMetadata> ReadAsync(string filePath, MediaType mediaType, CancellationToken ct = default);
+    (double? Latitude, double? Longitude) TryExtractGpsFromHeaderBytes(ReadOnlySpan<byte> headerBytes) => (null, null);
 }
 
 public interface IImageDecoder

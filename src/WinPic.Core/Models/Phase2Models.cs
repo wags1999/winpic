@@ -52,6 +52,16 @@ public sealed class AppSettings
     public int SlideshowIntervalSeconds { get; set; } = 5;
     public bool SlideshowShuffle { get; set; }
     public bool SlideshowLoop { get; set; } = true;
+
+    // Smart Import Suggestions: iCloud Calendar & Local AI Settings
+    public bool EnableSmartImportSuggestions { get; set; } = true;
+    public string ICloudAppleId { get; set; } = string.Empty;
+    public string ICloudCalDavServer { get; set; } = "https://caldav.icloud.com";
+    public string CalendarIcsSource { get; set; } = string.Empty; // .ics URL (https/webcal) or local .ics file path
+    public bool EnableOnnxLocalAi { get; set; } = true;
+    public bool EnableOllamaVlm { get; set; }
+    public string OllamaEndpoint { get; set; } = "http://localhost:11434";
+    public string OllamaModel { get; set; } = "gemma3:4b";
 }
 
 public sealed record MetadataSyncStatus(int PendingCount, bool IsSyncing, string? LastMessage = null);
