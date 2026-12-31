@@ -29,6 +29,7 @@ public interface ICatalogRepository
     Task MarkHoverSpriteReadyAsync(int mediaId, CancellationToken ct = default);
     Task<bool> TryMoveMediaAsync(string oldPath, string newPath, long ntfsFileId, CancellationToken ct = default);
     Task DeleteMediaByPathAsync(string filePath, CancellationToken ct = default);
+    Task DeleteMediaByIdsAsync(IReadOnlyList<int> mediaIds, CancellationToken ct = default);
     Task<int> PruneMissingFilesInFolderAsync(int folderId, IReadOnlySet<string> existingFileNames, CancellationToken ct = default);
 
     // Queries
@@ -137,6 +138,22 @@ public interface IVideoProcessor
     Task<ExtractedMetadata?> ProbeVideoMetadataAsync(string filePath, CancellationToken ct = default);
     Task<byte[]?> ExtractThumbnailWebpAsync(string filePath, int maxEdgePx, CancellationToken ct = default);
     Task<byte[]?> ExtractHoverSpriteWebpAsync(string filePath, int frameCount, int tileWidth, int tileHeight, CancellationToken ct = default);
+    Task<(bool Success, string? Error)> ConvertVideoToMp4Async(string inputPath, string outputPath, CancellationToken ct = default)
+        => Task.FromResult<(bool, string?)>((false, "FFmpeg is required for video conversion."));
+    Task<(bool Success, string? Error)> ExtractStillFrameJpegAsync(string inputPath, string outputPath, double? positionSeconds = null, CancellationToken ct = default)
+        => Task.FromResult<(bool, string?)>((false, "Video frame extraction unavailable."));
+}
+
+public interface IMediaFileOperationsService
+{
+    Task<(bool Success, string? Error)> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default);
+    Task<(string? NewFilePath, string? Error)> DuplicateFileAsync(string sourcePath, CancellationToken ct = default);
+    Task<(string? NewFilePath, string? Error)> ConvertFileAsync(
+        string sourcePath,
+        MediaType mediaType,
+        MediaConvertFormat targetFormat,
+        double? videoPositionSeconds = null,
+        CancellationToken ct = default);
 }
 
 public interface ILibraryIndexer

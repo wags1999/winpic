@@ -74,6 +74,121 @@ public sealed class FfmpegVideoProcessor : IVideoProcessor
         return await RunProcessCaptureStdoutAsync(_ffmpegPath, args, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
     }
 
+    public async Task<(bool Success, string? Error)> ConvertVideoToMp4Async(string inputPath, string outputPath, CancellationToken ct = default)
+    {
+        if (!File.Exists(inputPath)) return (false, "Source video not found.");
+        if (string.IsNullOrEmpty(_ffmpegPath))
+        {
+            return (false, "FFmpeg was not found on PATH. Install FFmpeg (e.g. 'winget install Gyan.FFmpeg') to convert videos to MP4.");
+        }
+
+        var tmpPath = outputPath + ".winpic_conv.mp4";
+        try
+        {
+            var args = $"-y -hide_banner -loglevel error -i \"{inputPath}\" -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart \"{tmpPath}\"";
+            var (ok, err) = await RunProcessStatusAsync(_ffmpegPath, args, TimeSpan.FromMinutes(15), ct).ConfigureAwait(false);
+            if (!ok || !File.Exists(tmpPath) || new FileInfo(tmpPath).Length == 0)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                return (false, string.IsNullOrWhiteSpace(err) ? "FFmpeg conversion failed." : err.Trim());
+            }
+
+            File.Move(tmpPath, outputPath, overwrite: false);
+            try { File.SetLastWriteTimeUtc(outputPath, File.GetLastWriteTimeUtc(inputPath)); } catch { }
+            return (true, null);
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            return (false, ex.Message);
+        }
+    }
+
+    public async Task<(bool Success, string? Error)> ExtractStillFrameJpegAsync(
+        string inputPath,
+        string outputPath,
+        double? positionSeconds = null,
+        CancellationToken ct = default)
+    {
+        if (!File.Exists(inputPath)) return (false, "Source video not found.");
+
+        try
+        {
+            if (!string.IsNullOrEmpty(_ffmpegPath))
+            {
+                var pos = Math.Max(0, positionSeconds ?? 1.0);
+                var ts = pos.ToString("F3", CultureInfo.InvariantCulture);
+                var args = $"-y -hide_banner -loglevel error -ss {ts} -i \"{inputPath}\" -frames:v 1 -q:v 2 \"{outputPath}\"";
+                var (ok, _) = await RunProcessStatusAsync(_ffmpegPath, args, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+                if (ok && File.Exists(outputPath) && new FileInfo(outputPath).Length > 0)
+                {
+                    try { File.SetLastWriteTimeUtc(outputPath, File.GetLastWriteTimeUtc(inputPath)); } catch { }
+                    return (true, null);
+                }
+
+                // Fallback to t=0 for very short videos
+                if (pos > 0)
+                {
+                    args = $"-y -hide_banner -loglevel error -ss 0 -i \"{inputPath}\" -frames:v 1 -q:v 2 \"{outputPath}\"";
+                    (ok, _) = await RunProcessStatusAsync(_ffmpegPath, args, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+                    if (ok && File.Exists(outputPath) && new FileInfo(outputPath).Length > 0)
+                    {
+                        try { File.SetLastWriteTimeUtc(outputPath, File.GetLastWriteTimeUtc(inputPath)); } catch { }
+                        return (true, null);
+                    }
+                }
+            }
+
+            // Windows Shell high-res fallback if FFmpeg isn't installed
+            var fallbackBytes = await ExtractThumbWithWindowsShellAsync(inputPath, 1920, ct).ConfigureAwait(false);
+            if (fallbackBytes is { Length: > 0 })
+            {
+                await File.WriteAllBytesAsync(outputPath, fallbackBytes, ct).ConfigureAwait(false);
+                try { File.SetLastWriteTimeUtc(outputPath, File.GetLastWriteTimeUtc(inputPath)); } catch { }
+                return (true, null);
+            }
+
+            return (false, "Could not extract a frame from this video.");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private static async Task<(bool Ok, string StdErr)> RunProcessStatusAsync(string exePath, string args, TimeSpan timeout, CancellationToken ct)
+    {
+        using var proc = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
+            }
+        };
+
+        proc.Start();
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeout);
+
+        try
+        {
+            var errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            var err = await errTask.ConfigureAwait(false);
+            return (proc.ExitCode == 0, err);
+        }
+        catch
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+    }
+
     private async Task<byte[]?> ExtractThumbWithFfmpegAsync(string filePath, int maxEdgePx, CancellationToken ct)
     {
         var vf = $"scale='min({maxEdgePx},iw)':'min({maxEdgePx},ih)':force_original_aspect_ratio=decrease";

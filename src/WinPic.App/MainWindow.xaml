@@ -317,12 +317,24 @@
                 </ListView>
             </Grid>
 
-            <!-- CENTER VIEWPORT: VIRTUALIZED GALLERY OR SINGLE VIEWER -->
+            <!-- CENTER VIEWPORT: LOADING, EMPTY STATE, VIRTUALIZED GALLERY, OR SINGLE VIEWER -->
             <Grid Grid.Column="1">
-                <!-- Empty State -->
+                <!-- Initial Library Loading State (replaces flashing "Library is Empty" during startup) -->
+                <StackPanel
+                    x:Name="LoadingLibraryPanel"
+                    Visibility="Visible"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Spacing="12">
+                    <ProgressRing x:Name="LoadingLibraryRing" Width="44" Height="44" IsActive="True" />
+                    <TextBlock Text="Loading your library..." FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                    <TextBlock Text="Opening catalog and preparing thumbnails" FontSize="12" Opacity="0.65" HorizontalAlignment="Center" />
+                </StackPanel>
+
+                <!-- Empty State (only shown after loading finishes and catalog has 0 items) -->
                 <StackPanel
                     x:Name="EmptyStatePanel"
-                    Visibility="Visible"
+                    Visibility="Collapsed"
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
                     Spacing="12">
@@ -386,7 +398,7 @@
                 </ScrollViewer>
 
                 <!-- Single-Item Viewer (Photos + Hardware-Accelerated Video Player) -->
-                <Grid x:Name="ViewerPanel" Visibility="Collapsed" Background="#121212">
+                <Grid x:Name="ViewerPanel" Visibility="Collapsed" Background="#121212" RightTapped="OnViewerRightTapped">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />

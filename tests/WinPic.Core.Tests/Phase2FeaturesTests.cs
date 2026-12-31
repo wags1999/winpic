@@ -427,6 +427,79 @@ public sealed class Phase2FeaturesTests : IDisposable
         Assert.Equal(GalleryViewMode.Details, reloaded.Current.GalleryViewMode);
     }
 
+    [Fact]
+    public async Task MediaFileOperations_DuplicateAndConvertFormats_PreserveOriginalsAndProduceValidOutputs()
+    {
+        var dir = Path.Combine(_tempDir, "Ops");
+        Directory.CreateDirectory(dir);
+
+        // Create a real PNG source photo + companion .xmp sidecar
+        var pngPath = Path.Combine(dir, "Sunset.png");
+        using (var bmp = new SKBitmap(96, 64, SKColorType.Bgra8888, SKAlphaType.Premul))
+        {
+            using (var canvas = new SKCanvas(bmp)) canvas.Clear(SKColors.Coral);
+            using var img = SKImage.FromBitmap(bmp);
+            using var data = img.Encode(SKEncodedImageFormat.Png, 100);
+            await using var fs = File.OpenWrite(pngPath);
+            data.SaveTo(fs);
+        }
+        await File.WriteAllTextAsync(pngPath + ".xmp", "<x:xmpmeta/>");
+
+        var ops = new WinPic.Imaging.WindowsMediaFileOperationsService(new WinPic.Imaging.WicSkiaImageDecoder());
+
+        // 1. Duplicate twice -> "Sunset - Copy.png" and "Sunset - Copy (2).png" + .xmp sidecars
+        var (dup1, dupErr1) = await ops.DuplicateFileAsync(pngPath);
+        Assert.Null(dupErr1);
+        Assert.NotNull(dup1);
+        Assert.Equal("Sunset - Copy.png", Path.GetFileName(dup1));
+        Assert.True(File.Exists(dup1));
+        Assert.True(File.Exists(dup1 + ".xmp"));
+
+        var (dup2, dupErr2) = await ops.DuplicateFileAsync(pngPath);
+        Assert.Null(dupErr2);
+        Assert.Equal("Sunset - Copy (2).png", Path.GetFileName(dup2));
+
+        // 2. Convert non-JPEG PNG -> JPEG (.jpg), keeping original untouched
+        var (jpg1, jpgErr1) = await ops.ConvertFileAsync(pngPath, MediaType.Photo, MediaConvertFormat.Jpeg);
+        Assert.Null(jpgErr1);
+        Assert.NotNull(jpg1);
+        Assert.Equal("Sunset.jpg", Path.GetFileName(jpg1));
+        Assert.True(File.Exists(pngPath));
+        Assert.True(File.Exists(jpg1));
+        using (var decodedJpg = SKBitmap.Decode(jpg1))
+        {
+            Assert.NotNull(decodedJpg);
+            Assert.Equal(96, decodedJpg.Width);
+            Assert.Equal(64, decodedJpg.Height);
+        }
+
+        // Converting again must not overwrite Sunset.jpg -> creates Sunset (2).jpg
+        var (jpg2, jpgErr2) = await ops.ConvertFileAsync(pngPath, MediaType.Photo, MediaConvertFormat.Jpeg);
+        Assert.Null(jpgErr2);
+        Assert.Equal("Sunset (2).jpg", Path.GetFileName(jpg2));
+
+        // 3. Additional conversions: WebP, TIFF, BMP, and JPEG -> PNG
+        var (webpPath, webpErr) = await ops.ConvertFileAsync(pngPath, MediaType.Photo, MediaConvertFormat.Webp);
+        Assert.Null(webpErr);
+        Assert.Equal("Sunset.webp", Path.GetFileName(webpPath));
+        Assert.NotNull(SKBitmap.Decode(webpPath!));
+
+        var (tiffPath, tiffErr) = await ops.ConvertFileAsync(pngPath, MediaType.Photo, MediaConvertFormat.Tiff);
+        Assert.Null(tiffErr);
+        Assert.Equal("Sunset.tiff", Path.GetFileName(tiffPath));
+        Assert.True(new FileInfo(tiffPath!).Length > 0);
+
+        var (bmpPath, bmpErr) = await ops.ConvertFileAsync(pngPath, MediaType.Photo, MediaConvertFormat.Bmp);
+        Assert.Null(bmpErr);
+        Assert.Equal("Sunset.bmp", Path.GetFileName(bmpPath));
+        Assert.NotNull(SKBitmap.Decode(bmpPath!));
+
+        var (backToPng, pngErr) = await ops.ConvertFileAsync(jpg1, MediaType.Photo, MediaConvertFormat.Png);
+        Assert.Null(pngErr);
+        Assert.Equal("Sunset (2).png", Path.GetFileName(backToPng)); // Sunset.png already exists!
+        Assert.NotNull(SKBitmap.Decode(backToPng!));
+    }
+
     private static void CreateTinyJpeg(string path)
     {
         using var bmp = new SKBitmap(64, 48, SKColorType.Bgra8888, SKAlphaType.Premul);

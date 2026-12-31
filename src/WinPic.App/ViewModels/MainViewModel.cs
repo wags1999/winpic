@@ -39,6 +39,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly IVideoProcessor _videoProcessor;
     private readonly IMetadataSyncService _metadataSync;
     private readonly ISettingsService _settings;
+    private readonly IMediaFileOperationsService _fileOps;
+    private readonly IMetadataReader _metadataReader;
 
     private Action<Action>? _uiDispatcher;
     private Action<Action>? _lowPriorityUiDispatcher;
@@ -48,6 +50,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly SemaphoreSlim _sidebarRefreshLock = new(1, 1);
     private readonly Timer _catalogRefreshTimer;
     private int _catalogRefreshPending;
+    private long _suppressWatcherRefreshUntilTicks;
     private bool _initialized;
     private bool _disposed;
 
@@ -297,7 +300,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _isIndexing;
     public bool IsIndexing { get => _isIndexing; set => SetProperty(ref _isIndexing, value); }
 
-    private bool _isEmptyLibrary = true;
+    private bool _isLoadingLibrary = true;
+    public bool IsLoadingLibrary { get => _isLoadingLibrary; set => SetProperty(ref _isLoadingLibrary, value); }
+
+    private bool _isEmptyLibrary;
     public bool IsEmptyLibrary { get => _isEmptyLibrary; set => SetProperty(ref _isEmptyLibrary, value); }
 
     private LibraryStats _stats = new(0, 0, 0, 0, 0, 0, 0);
@@ -329,6 +335,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IVideoProcessor videoProcessor,
         IMetadataSyncService metadataSync,
         ISettingsService settings,
+        IMediaFileOperationsService fileOps,
+        IMetadataReader metadataReader,
         ViewportThumbnailScheduler thumbnailScheduler,
         ViewerPreloadCache viewerPreload,
         BatchRenameService renameService,
@@ -341,6 +349,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _videoProcessor = videoProcessor;
         _metadataSync = metadataSync;
         _settings = settings;
+        _fileOps = fileOps;
+        _metadataReader = metadataReader;
         ThumbnailScheduler = thumbnailScheduler;
         ViewerPreload = viewerPreload;
         RenameService = renameService;
@@ -395,25 +405,32 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public async Task InitializeAsync()
     {
-        await _settings.LoadAsync().ConfigureAwait(false);
-        _groupBy = _settings.Current.GalleryGroupBy;
-        _groupDirection = _settings.Current.GalleryGroupDirection;
-        _viewMode = _settings.Current.GalleryViewMode;
-        await _catalog.InitializeAsync().ConfigureAwait(false);
-        await _thumbCache.InitializeAsync().ConfigureAwait(false);
-        _initialized = true;
-        PostOnUi(() =>
+        try
         {
-            OnPropertyChanged(nameof(GroupBy));
-            OnPropertyChanged(nameof(GroupDirection));
-            OnPropertyChanged(nameof(IsGroupedMode));
-            OnPropertyChanged(nameof(ViewMode));
-            GroupOptionsChanged?.Invoke(this, EventArgs.Empty);
-            ViewModeChanged?.Invoke(this, EventArgs.Empty);
-        });
+            await _settings.LoadAsync().ConfigureAwait(false);
+            _groupBy = _settings.Current.GalleryGroupBy;
+            _groupDirection = _settings.Current.GalleryGroupDirection;
+            _viewMode = _settings.Current.GalleryViewMode;
+            await _catalog.InitializeAsync().ConfigureAwait(false);
+            await _thumbCache.InitializeAsync().ConfigureAwait(false);
+            _initialized = true;
+            PostOnUi(() =>
+            {
+                OnPropertyChanged(nameof(GroupBy));
+                OnPropertyChanged(nameof(GroupDirection));
+                OnPropertyChanged(nameof(IsGroupedMode));
+                OnPropertyChanged(nameof(ViewMode));
+                GroupOptionsChanged?.Invoke(this, EventArgs.Empty);
+                ViewModeChanged?.Invoke(this, EventArgs.Empty);
+            });
 
-        await RefreshSidebarAsync().ConfigureAwait(false);
-        await ExecuteQueryAsync().ConfigureAwait(false);
+            await RefreshSidebarAsync().ConfigureAwait(false);
+            await ExecuteQueryAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            await RunOnUiAsync(() => IsLoadingLibrary = false).ConfigureAwait(false);
+        }
 
         var dirtyCount = await _catalog.GetDirtyMetadataCountAsync().ConfigureAwait(false);
         if (dirtyCount > 0)
@@ -1132,6 +1149,369 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         await _metadataSync.SyncNowAsync().ConfigureAwait(false);
     }
 
+    public async Task<(int DeletedCount, int FailedCount, string? LastError)> DeleteMediaItemsAsync(IReadOnlyList<int> mediaIds)
+    {
+        if (mediaIds.Count == 0) return (0, 0, null);
+
+        var distinctIds = mediaIds.Distinct().ToArray();
+        var itemsMap = await _catalog.GetMediaBatchByIdsAsync(distinctIds).ConfigureAwait(false);
+        if (itemsMap.Count == 0) return (0, 0, null);
+
+        // Compute neighbor item to focus after deletion (so single viewer & gallery advance smoothly)
+        var deletingSet = new HashSet<int>(distinctIds);
+        int nextFocusId = 0;
+        var currentSlots = Slots.AsSpan().ToArray();
+        var anchorIdx = SelectedIndex >= 0 ? SelectedIndex : Slots.IndexOfMediaId(distinctIds[0]);
+        if (anchorIdx >= 0)
+        {
+            for (var i = anchorIdx + 1; i < currentSlots.Length; i++)
+            {
+                if (!deletingSet.Contains(currentSlots[i].MediaId))
+                {
+                    nextFocusId = currentSlots[i].MediaId;
+                    break;
+                }
+            }
+            if (nextFocusId == 0)
+            {
+                for (var i = anchorIdx - 1; i >= 0; i--)
+                {
+                    if (!deletingSet.Contains(currentSlots[i].MediaId))
+                    {
+                        nextFocusId = currentSlots[i].MediaId;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // INSTANT UI SHORTCUT: Remove deleted tiles from memory (Groups + Slots) immediately so the user never waits
+        // for Recycle Bin Shell I/O, SQLite write locks, or FileSystemWatcher re-scans!
+        var remainingSlots = currentSlots.Where(s => !deletingSet.Contains(s.MediaId)).ToArray();
+        var remainingGroups = Groups.Count == 0
+            ? Groups
+            : Groups
+                .Select(g =>
+                {
+                    var kept = g.Slots.Where(s => !deletingSet.Contains(s.MediaId)).ToArray();
+                    return kept.Length == g.Slots.Length
+                        ? g
+                        : new MediaGroupBucket
+                        {
+                            Key = g.Key,
+                            Title = g.Title,
+                            Subtitle = g.Subtitle,
+                            Slots = kept,
+                            IsExpanded = g.IsExpanded
+                        };
+                })
+                .Where(g => g.Count > 0)
+                .ToArray();
+
+        await RunOnUiAsync(() =>
+        {
+            foreach (var id in distinctIds)
+            {
+                _selectedMediaIds.Remove(id);
+                _mediaPathCache.TryRemove(id, out _);
+            }
+            _mediaDetailsCache.Clear();
+
+            Groups = remainingGroups;
+            Slots.ReplaceAll(remainingSlots);
+            if (remainingSlots.Length == 0 && !HasActiveFacetFilters && ActiveFilter == ActiveNavFilter.AllMedia)
+            {
+                IsEmptyLibrary = true;
+            }
+            StatusText = distinctIds.Length == 1
+                ? "Moving 1 item to Recycle Bin..."
+                : $"Moving {distinctIds.Length:N0} items to Recycle Bin...";
+            SlotsReloaded?.Invoke(this, EventArgs.Empty);
+        }).ConfigureAwait(false);
+
+        // Advance selection / single viewer immediately while Shell Recycle Bin runs
+        if (nextFocusId > 0)
+        {
+            await SelectMediaAsync(nextFocusId, ctrlPressed: false, shiftPressed: false).ConfigureAwait(false);
+        }
+        else
+        {
+            await RunOnUiAsync(() =>
+            {
+                _selectedMediaIds.Clear();
+                SelectedMediaId = 0;
+                SelectedIndex = -1;
+                SelectedCount = 0;
+                SelectedMedia = null;
+                if (IsViewerMode)
+                {
+                    IsViewerMode = false;
+                    ViewerItemChanged?.Invoke(this, null);
+                }
+                SelectionChanged?.Invoke(this, EventArgs.Empty);
+            }).ConfigureAwait(false);
+        }
+
+        // Suppress the redundant FileSystemWatcher echo triggered by our own Recycle Bin delete
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(2.5).Ticks);
+
+        // Perform actual Windows Recycle Bin moves + single-transaction SQLite primary-key delete in background
+        var succeededIds = new List<int>(distinctIds.Length);
+        int failed = 0;
+        string? lastError = null;
+
+        foreach (var id in distinctIds)
+        {
+            if (!itemsMap.TryGetValue(id, out var item)) continue;
+            var (ok, err) = await _fileOps.MoveToRecycleBinAsync(item.FilePath).ConfigureAwait(false);
+            if (ok)
+            {
+                succeededIds.Add(id);
+                await _thumbCache.DeleteAsync(id).ConfigureAwait(false);
+            }
+            else
+            {
+                failed++;
+                lastError = err;
+            }
+        }
+
+        if (succeededIds.Count > 0)
+        {
+            await _catalog.DeleteMediaByIdsAsync(succeededIds).ConfigureAwait(false);
+        }
+
+        // Only re-query the full gallery if a delete failed (to restore any item that could not be recycled)
+        if (failed > 0)
+        {
+            await ExecuteQueryAsync().ConfigureAwait(false);
+        }
+
+        // Refresh sidebar folder/tag counts quietly in the background
+        _ = RefreshSidebarAsync();
+
+        var deleted = succeededIds.Count;
+        PostOnUi(() =>
+        {
+            StatusText = failed == 0
+                ? $"Moved {deleted:N0} {(deleted == 1 ? "item" : "items")} to Recycle Bin."
+                : $"Moved {deleted:N0} to Recycle Bin ({failed:N0} failed: {lastError}).";
+        });
+
+        return (deleted, failed, lastError);
+    }
+
+    public async Task<(int CreatedCount, int FailedCount, string? LastError)> DuplicateMediaItemsAsync(IReadOnlyList<int> mediaIds)
+    {
+        if (mediaIds.Count == 0) return (0, 0, null);
+
+        var itemsMap = await _catalog.GetMediaBatchByIdsAsync(mediaIds).ConfigureAwait(false);
+        if (itemsMap.Count == 0) return (0, 0, null);
+
+        int created = 0, failed = 0, lastNewMediaId = 0;
+        string? lastError = null;
+
+        PostOnUi(() => StatusText = mediaIds.Count == 1 ? "Duplicating item..." : $"Duplicating {mediaIds.Count:N0} items...");
+
+        foreach (var id in mediaIds.Distinct())
+        {
+            if (!itemsMap.TryGetValue(id, out var item)) continue;
+            var (newPath, err) = await _fileOps.DuplicateFileAsync(item.FilePath).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(newPath))
+            {
+                created++;
+                var newId = await IndexSingleNewFileAsync(newPath, item).ConfigureAwait(false);
+                if (newId > 0) lastNewMediaId = newId;
+            }
+            else
+            {
+                failed++;
+                lastError = err;
+            }
+        }
+
+        _mediaDetailsCache.Clear();
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        await ExecuteQueryAsync().ConfigureAwait(false);
+
+        if (lastNewMediaId > 0 && !IsViewerMode)
+        {
+            await SelectMediaAsync(lastNewMediaId).ConfigureAwait(false);
+        }
+
+        PostOnUi(() =>
+        {
+            StatusText = failed == 0
+                ? $"Created {created:N0} duplicate {(created == 1 ? "file" : "files")} in the same folder."
+                : $"Duplicated {created:N0} ({failed:N0} failed: {lastError}).";
+        });
+
+        return (created, failed, lastError);
+    }
+
+    public async Task<(int ConvertedCount, int SkippedCount, int FailedCount, string? LastError)> ConvertMediaItemsAsync(
+        IReadOnlyList<int> mediaIds,
+        MediaConvertFormat targetFormat,
+        double? videoPositionSeconds = null)
+    {
+        if (mediaIds.Count == 0) return (0, 0, 0, null);
+
+        var itemsMap = await _catalog.GetMediaBatchByIdsAsync(mediaIds).ConfigureAwait(false);
+        if (itemsMap.Count == 0) return (0, 0, 0, null);
+
+        int converted = 0, skipped = 0, failed = 0, lastNewMediaId = 0;
+        string? lastError = null;
+        var formatLabel = GetConvertFormatDisplayName(targetFormat);
+        var orderedIds = mediaIds.Distinct().ToArray();
+
+        for (var i = 0; i < orderedIds.Length; i++)
+        {
+            var id = orderedIds[i];
+            if (!itemsMap.TryGetValue(id, out var item)) continue;
+
+            if (!IsFormatConversionApplicable(item, targetFormat))
+            {
+                skipped++;
+                continue;
+            }
+
+            var stepNum = i + 1;
+            PostOnUi(() => StatusText = $"Converting {stepNum}/{orderedIds.Length} ({item.FileName}) to {formatLabel}...");
+
+            var (newPath, err) = await _fileOps.ConvertFileAsync(item.FilePath, item.MediaType, targetFormat, videoPositionSeconds).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(newPath))
+            {
+                converted++;
+                var newId = await IndexSingleNewFileAsync(newPath, item).ConfigureAwait(false);
+                if (newId > 0) lastNewMediaId = newId;
+            }
+            else
+            {
+                failed++;
+                lastError = err;
+            }
+        }
+
+        if (converted > 0)
+        {
+            _mediaDetailsCache.Clear();
+            await RefreshSidebarAsync().ConfigureAwait(false);
+            await ExecuteQueryAsync().ConfigureAwait(false);
+
+            if (lastNewMediaId > 0 && !IsViewerMode)
+            {
+                await SelectMediaAsync(lastNewMediaId).ConfigureAwait(false);
+            }
+        }
+
+        PostOnUi(() =>
+        {
+            if (converted == 0 && failed == 0 && skipped > 0)
+            {
+                StatusText = $"No items needed conversion to {formatLabel}.";
+            }
+            else if (failed == 0)
+            {
+                StatusText = $"Converted {converted:N0} {(converted == 1 ? "item" : "items")} to {formatLabel} (originals preserved).";
+            }
+            else
+            {
+                StatusText = $"Converted {converted:N0} to {formatLabel} ({failed:N0} failed: {lastError}).";
+            }
+        });
+
+        return (converted, skipped, failed, lastError);
+    }
+
+    public static bool IsFormatConversionApplicable(MediaItem item, MediaConvertFormat format)
+    {
+        var ext = Path.GetExtension(item.FileName).ToLowerInvariant();
+        return format switch
+        {
+            MediaConvertFormat.Jpeg => item.MediaType != MediaType.Video && ext is not (".jpg" or ".jpeg" or ".jpe" or ".jfif"),
+            MediaConvertFormat.Png => item.MediaType != MediaType.Video && ext != ".png",
+            MediaConvertFormat.Webp => item.MediaType != MediaType.Video && ext != ".webp",
+            MediaConvertFormat.Tiff => item.MediaType != MediaType.Video && ext is not (".tif" or ".tiff"),
+            MediaConvertFormat.Bmp => item.MediaType != MediaType.Video && ext != ".bmp",
+            MediaConvertFormat.Mp4H264 => item.MediaType == MediaType.Video,
+            MediaConvertFormat.VideoFrameJpeg => item.MediaType == MediaType.Video,
+            _ => false
+        };
+    }
+
+    public static string GetConvertFormatDisplayName(MediaConvertFormat format) => format switch
+    {
+        MediaConvertFormat.Jpeg => "JPEG (.jpg)",
+        MediaConvertFormat.Png => "PNG (.png — Lossless)",
+        MediaConvertFormat.Webp => "WebP (.webp — Compact)",
+        MediaConvertFormat.Tiff => "TIFF (.tiff — Archival)",
+        MediaConvertFormat.Bmp => "BMP (.bmp)",
+        MediaConvertFormat.Mp4H264 => "MP4 (H.264 / AAC)",
+        MediaConvertFormat.VideoFrameJpeg => "Still Frame JPEG (.jpg)",
+        _ => format.ToString()
+    };
+
+    private async Task<int> IndexSingleNewFileAsync(string newFilePath, MediaItem? sourceItem)
+    {
+        try
+        {
+            if (!File.Exists(newFilePath)) return 0;
+            var fi = new FileInfo(newFilePath);
+            var dir = fi.DirectoryName ?? string.Empty;
+            if (!MediaFileExtensions.TryClassify(fi.Name.AsSpan(), out var mediaType)) return 0;
+
+            var folderId = sourceItem is not null && string.Equals(sourceItem.FolderPath, dir, StringComparison.OrdinalIgnoreCase)
+                ? sourceItem.FolderId
+                : await _catalog.GetOrCreateFolderIdAsync(dir, null, isWatchedRoot: false).ConfigureAwait(false);
+
+            var stub = new DiscoveredFileStub(
+                folderId,
+                dir,
+                fi.Name,
+                fi.Extension.ToLowerInvariant(),
+                mediaType,
+                fi.Length,
+                fi.LastWriteTimeUtc.Ticks,
+                0);
+
+            var inserted = await _catalog.BulkUpsertFileStubsAsync(new[] { stub }).ConfigureAwait(false);
+            if (inserted.Count == 0) return 0;
+
+            var newId = inserted[0].MediaId;
+            var meta = await _metadataReader.ReadAsync(newFilePath, mediaType).ConfigureAwait(false);
+
+            // Preserve DateTaken from source if target format (e.g. PNG/BMP/WebP) doesn't store EXIF DateTaken
+            if (meta.DateTakenUtcTicks <= 0 && sourceItem is { DateTakenUtcTicks: > 0 })
+            {
+                meta = meta with { DateTakenUtcTicks = sourceItem.DateTakenUtcTicks };
+            }
+
+            await _catalog.BulkUpdateMetadataAsync(new[] { (newId, meta) }).ConfigureAwait(false);
+
+            // Carry over catalog organization (rating, flag, caption, location, tags) from source item!
+            if (sourceItem is not null)
+            {
+                if (sourceItem.Rating > 0) await _catalog.SetRatingAsync(new[] { newId }, sourceItem.Rating).ConfigureAwait(false);
+                if (sourceItem.Flag != MediaFlag.None) await _catalog.SetFlagAsync(new[] { newId }, sourceItem.Flag).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(sourceItem.Caption)) await _catalog.SetCaptionAsync(newId, sourceItem.Caption).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(sourceItem.LocationName) || sourceItem.Latitude.HasValue)
+                {
+                    await _catalog.SetLocationAsync(new[] { newId }, sourceItem.LocationName, sourceItem.Latitude, sourceItem.Longitude).ConfigureAwait(false);
+                }
+                foreach (var tag in sourceItem.Tags)
+                {
+                    await _catalog.AddTagAsync(new[] { newId }, tag).ConfigureAwait(false);
+                }
+            }
+
+            return newId;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     public async Task AfterBatchRenameOrImportAsync()
     {
         _mediaPathCache.Clear();
@@ -1275,6 +1655,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void OnCatalogUpdated(object? sender, EventArgs e)
     {
         if (_disposed) return;
+        if (ReferenceEquals(sender, _watcher) && DateTime.UtcNow.Ticks < Volatile.Read(ref _suppressWatcherRefreshUntilTicks))
+        {
+            return;
+        }
 
         var delayMs = IsIndexing && Slots.Count > 0 ? 3000 : 150;
         if (Interlocked.Exchange(ref _catalogRefreshPending, 1) == 0)

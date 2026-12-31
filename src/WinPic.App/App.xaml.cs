@@ -76,6 +76,7 @@ public partial class App : Application
         services.AddSingleton<IMetadataSyncService, BackgroundMetadataSyncService>();
         services.AddSingleton<IImageDecoder, WicSkiaImageDecoder>();
         services.AddSingleton<IImageAutoRotator, WicImageAutoRotator>();
+        services.AddSingleton<IMediaFileOperationsService, WindowsMediaFileOperationsService>();
         services.AddSingleton<ViewportThumbnailScheduler>();
         services.AddSingleton<ViewerPreloadCache>();
         services.AddSingleton<ILibraryIndexer, LibraryIndexer>();

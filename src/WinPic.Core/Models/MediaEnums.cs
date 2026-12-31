@@ -72,3 +72,14 @@ public enum CacheVariant : byte
     Preview = 1,
     VideoHoverSprite = 2
 }
+
+public enum MediaConvertFormat : byte
+{
+    Jpeg = 0,
+    Png = 1,
+    Webp = 2,
+    Tiff = 3,
+    Bmp = 4,
+    Mp4H264 = 5,
+    VideoFrameJpeg = 6
+}

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Windowing;
@@ -6,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Media.Core;
 using Windows.Storage.Pickers;
 using Windows.System;
@@ -27,6 +29,7 @@ public sealed partial class MainWindow : Window
     private int _currentDecodedWidth;
     private int _currentDecodedHeight;
     private bool _suppressFilterEvents;
+    private bool _isDeleteDialogOpen;
 
     private static readonly GalleryViewMode[] AllViewModeMenuOptions =
     [
@@ -165,6 +168,7 @@ public sealed partial class MainWindow : Window
                     break;
                 case nameof(MainViewModel.IsViewerMode):
                 case nameof(MainViewModel.IsEmptyLibrary):
+                case nameof(MainViewModel.IsLoadingLibrary):
                     UpdateGalleryVisibility();
                     break;
                 case nameof(MainViewModel.ActiveHeaderTitle):
@@ -191,20 +195,34 @@ public sealed partial class MainWindow : Window
 
     private void UpdateGalleryVisibility()
     {
-        if (_vm.IsViewerMode)
+        if (_vm.IsLoadingLibrary)
         {
+            LoadingLibraryPanel.Visibility = Visibility.Visible;
+            LoadingLibraryRing.IsActive = true;
+            EmptyStatePanel.Visibility = Visibility.Collapsed;
+            GalleryScrollViewer.Visibility = Visibility.Collapsed;
+            ViewerPanel.Visibility = Visibility.Collapsed;
+        }
+        else if (_vm.IsViewerMode)
+        {
+            LoadingLibraryPanel.Visibility = Visibility.Collapsed;
+            LoadingLibraryRing.IsActive = false;
             EmptyStatePanel.Visibility = Visibility.Collapsed;
             GalleryScrollViewer.Visibility = Visibility.Collapsed;
             ViewerPanel.Visibility = Visibility.Visible;
         }
         else if (_vm.IsEmptyLibrary && _vm.Slots.Count == 0 && !_vm.HasActiveFacetFilters)
         {
+            LoadingLibraryPanel.Visibility = Visibility.Collapsed;
+            LoadingLibraryRing.IsActive = false;
             EmptyStatePanel.Visibility = Visibility.Visible;
             GalleryScrollViewer.Visibility = Visibility.Collapsed;
             ViewerPanel.Visibility = Visibility.Collapsed;
         }
         else
         {
+            LoadingLibraryPanel.Visibility = Visibility.Collapsed;
+            LoadingLibraryRing.IsActive = false;
             EmptyStatePanel.Visibility = Visibility.Collapsed;
             GalleryScrollViewer.Visibility = Visibility.Visible;
             ViewerPanel.Visibility = Visibility.Collapsed;
@@ -503,18 +521,37 @@ public sealed partial class MainWindow : Window
         targetItems.Add(descItem);
     }
 
-    private void OnGalleryRightTapped(object sender, RightTappedRoutedEventArgs e)
+    private async void OnGalleryRightTapped(object sender, RightTappedRoutedEventArgs e)
     {
         if (e.Handled || _vm.IsViewerMode) return;
+        var anchorPoint = e.GetPosition(GalleryScrollViewer);
+
+        // Detect if user right-clicked directly on a media tile (vs empty gallery canvas)
+        var clickedTile = FindVisualAncestor<MediaTileControl>(e.OriginalSource as DependencyObject);
+        IReadOnlyList<MediaItem> targetItems = [];
+
+        if (clickedTile is not null && clickedTile.MediaId > 0)
+        {
+            if (!_vm.IsMediaSelected(clickedTile.MediaId))
+            {
+                await _vm.SelectMediaAsync(clickedTile.MediaId, ctrlPressed: false, shiftPressed: false);
+            }
+            targetItems = await _vm.GetSelectedMediaItemsAsync();
+        }
 
         var flyout = new MenuFlyout();
+
+        // Item-specific actions when right-clicking a photo/video tile
+        if (targetItems.Count > 0)
+        {
+            PopulateMediaItemActions(flyout.Items, targetItems, isViewerMode: false);
+            flyout.Items.Add(new MenuFlyoutSeparator());
+        }
 
         // View > (WPG Thumbnails / Thumbnails with ... / Details)
         var viewSub = new MenuFlyoutSubItem { Text = "View" };
         PopulateViewModeFlyoutItems(viewSub.Items);
         flyout.Items.Add(viewSub);
-
-        flyout.Items.Add(new MenuFlyoutSeparator());
 
         // Group by >
         var groupSub = new MenuFlyoutSubItem { Text = "Group by" };
@@ -573,7 +610,271 @@ public sealed partial class MainWindow : Window
         flyout.Items.Add(refreshItem);
         flyout.Items.Add(selectAllItem);
 
-        flyout.ShowAt(GalleryScrollViewer, e.GetPosition(GalleryScrollViewer));
+        flyout.ShowAt(GalleryScrollViewer, anchorPoint);
+    }
+
+    private async void OnViewerRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if (e.Handled || !_vm.IsViewerMode || _vm.SelectedMediaId <= 0) return;
+        var anchorPoint = e.GetPosition(ViewerPanel);
+
+        var current = _vm.SelectedMedia ?? await _vm.ResolveMediaItemAsync(_vm.SelectedMediaId);
+        if (current is null) return;
+
+        var flyout = new MenuFlyout();
+        PopulateMediaItemActions(flyout.Items, new[] { current }, isViewerMode: true);
+        flyout.ShowAt(ViewerPanel, anchorPoint);
+    }
+
+    private void PopulateMediaItemActions(
+        IList<MenuFlyoutItemBase> menuItems,
+        IReadOnlyList<MediaItem> selectedItems,
+        bool isViewerMode)
+    {
+        if (selectedItems.Count == 0) return;
+        var isSingle = selectedItems.Count == 1;
+        var first = selectedItems[0];
+        var selectedIds = selectedItems.Select(i => i.MediaId).ToArray();
+
+        if (!isViewerMode && isSingle)
+        {
+            var openItem = new MenuFlyoutItem
+            {
+                Text = "Open",
+                Icon = new FontIcon { Glyph = "\uE8A7" }
+            };
+            openItem.Click += (_, _) => _ = _vm.OpenViewerAsync(first.MediaId);
+            menuItems.Add(openItem);
+        }
+
+        if (isViewerMode)
+        {
+            // Rating >
+            var rateSub = new MenuFlyoutSubItem
+            {
+                Text = "Rating",
+                Icon = new FontIcon { Glyph = "\uE734" }
+            };
+            var clearRate = new ToggleMenuFlyoutItem { Text = "Unrated", IsChecked = first.Rating == 0 };
+            clearRate.Click += (_, _) => _ = _vm.SetRatingAsync(0);
+            rateSub.Items.Add(clearRate);
+            for (byte r = 1; r <= 5; r++)
+            {
+                var stars = r;
+                var rateOption = new ToggleMenuFlyoutItem
+                {
+                    Text = $"{new string('★', stars)} ({stars})",
+                    IsChecked = first.Rating == stars
+                };
+                rateOption.Click += (_, _) => _ = _vm.SetRatingAsync(stars);
+                rateSub.Items.Add(rateOption);
+            }
+            menuItems.Add(rateSub);
+
+            // Flag >
+            var flagSub = new MenuFlyoutSubItem
+            {
+                Text = "Flag",
+                Icon = new FontIcon { Glyph = "\uE7C1" }
+            };
+            var pickOpt = new ToggleMenuFlyoutItem { Text = "Pick (P)", IsChecked = first.Flag == MediaFlag.Pick };
+            pickOpt.Click += (_, _) => _ = _vm.SetFlagAsync(MediaFlag.Pick);
+            var rejOpt = new ToggleMenuFlyoutItem { Text = "Reject (X)", IsChecked = first.Flag == MediaFlag.Reject };
+            rejOpt.Click += (_, _) => _ = _vm.SetFlagAsync(MediaFlag.Reject);
+            var clrOpt = new ToggleMenuFlyoutItem { Text = "Unflagged (U)", IsChecked = first.Flag == MediaFlag.None };
+            clrOpt.Click += (_, _) => _ = _vm.SetFlagAsync(MediaFlag.None);
+            flagSub.Items.Add(pickOpt);
+            flagSub.Items.Add(rejOpt);
+            flagSub.Items.Add(clrOpt);
+            menuItems.Add(flagSub);
+
+            menuItems.Add(new MenuFlyoutSeparator());
+        }
+
+        // Duplicate (saved to same folder with updated filename)
+        var dupItem = new MenuFlyoutItem
+        {
+            Text = isSingle ? "Duplicate" : $"Duplicate ({selectedItems.Count:N0} items)",
+            Icon = new FontIcon { Glyph = "\uE8C8" }
+        };
+        dupItem.Click += (_, _) => _ = _vm.DuplicateMediaItemsAsync(selectedIds);
+        menuItems.Add(dupItem);
+
+        // Convert to > (JPEG for non-JPEG photos + PNG, WebP, TIFF, BMP + MP4 / Still Frame for videos)
+        var convertSub = new MenuFlyoutSubItem
+        {
+            Text = "Convert to",
+            Icon = new FontIcon { Glyph = "\uE8AB" }
+        };
+
+        var photoFormats = new[]
+        {
+            MediaConvertFormat.Jpeg,
+            MediaConvertFormat.Png,
+            MediaConvertFormat.Webp,
+            MediaConvertFormat.Tiff,
+            MediaConvertFormat.Bmp
+        };
+
+        var addedPhotoFormat = false;
+        foreach (var fmt in photoFormats)
+        {
+            var eligibleCount = selectedItems.Count(item => MainViewModel.IsFormatConversionApplicable(item, fmt));
+            if (eligibleCount == 0) continue;
+
+            var capturedFmt = fmt;
+            var label = isSingle
+                ? MainViewModel.GetConvertFormatDisplayName(fmt)
+                : $"{MainViewModel.GetConvertFormatDisplayName(fmt)} ({eligibleCount:N0})";
+            var convItem = new MenuFlyoutItem { Text = label };
+            convItem.Click += (_, _) => _ = _vm.ConvertMediaItemsAsync(selectedIds, capturedFmt);
+            convertSub.Items.Add(convItem);
+            addedPhotoFormat = true;
+        }
+
+        var videoCount = selectedItems.Count(i => i.MediaType == MediaType.Video);
+        if (videoCount > 0)
+        {
+            if (addedPhotoFormat) convertSub.Items.Add(new MenuFlyoutSeparator());
+
+            var mp4Label = isSingle
+                ? MainViewModel.GetConvertFormatDisplayName(MediaConvertFormat.Mp4H264)
+                : $"{MainViewModel.GetConvertFormatDisplayName(MediaConvertFormat.Mp4H264)} ({videoCount:N0})";
+            var mp4Item = new MenuFlyoutItem { Text = mp4Label };
+            mp4Item.Click += (_, _) => _ = _vm.ConvertMediaItemsAsync(selectedIds, MediaConvertFormat.Mp4H264);
+            convertSub.Items.Add(mp4Item);
+
+            var frameLabel = isViewerMode && isSingle
+                ? "Capture Current Frame as JPEG (.jpg)"
+                : (isSingle ? "Extract Still Frame as JPEG (.jpg)" : $"Extract Still Frame as JPEG ({videoCount:N0})");
+            var frameItem = new MenuFlyoutItem { Text = frameLabel };
+            frameItem.Click += (_, _) =>
+            {
+                double? posSec = null;
+                if (isViewerMode && isSingle && ViewerVideoPlayer.MediaPlayer?.PlaybackSession is { } session)
+                {
+                    posSec = session.Position.TotalSeconds;
+                }
+                _ = _vm.ConvertMediaItemsAsync(selectedIds, MediaConvertFormat.VideoFrameJpeg, posSec);
+            };
+            convertSub.Items.Add(frameItem);
+        }
+
+        if (convertSub.Items.Count > 0)
+        {
+            menuItems.Add(convertSub);
+        }
+
+        if (isSingle)
+        {
+            var openExplorerItem = new MenuFlyoutItem
+            {
+                Text = "Open in File Explorer",
+                Icon = new FontIcon { Glyph = "\uE8DA" }
+            };
+            openExplorerItem.Click += (_, _) =>
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{first.FilePath}\"") { UseShellExecute = true });
+                }
+                catch { }
+            };
+            menuItems.Add(openExplorerItem);
+
+            var copyPathItem = new MenuFlyoutItem
+            {
+                Text = "Copy File Path",
+                Icon = new FontIcon { Glyph = "\uE71B" }
+            };
+            copyPathItem.Click += (_, _) =>
+            {
+                try
+                {
+                    var pkg = new DataPackage();
+                    pkg.SetText(first.FilePath);
+                    Clipboard.SetContent(pkg);
+                    _vm.StatusText = "Copied file path to clipboard.";
+                }
+                catch { }
+            };
+            menuItems.Add(copyPathItem);
+        }
+
+        menuItems.Add(new MenuFlyoutSeparator());
+
+        var deleteItem = new MenuFlyoutItem
+        {
+            Text = isSingle ? "Delete (Move to Recycle Bin)..." : $"Delete {selectedItems.Count:N0} items (Move to Recycle Bin)...",
+            Icon = new FontIcon { Glyph = "\uE74D" }
+        };
+        deleteItem.Click += (_, _) => _ = ConfirmAndDeleteSelectedAsync(selectedIds);
+        menuItems.Add(deleteItem);
+    }
+
+    private async Task ConfirmAndDeleteSelectedAsync(IReadOnlyList<int>? explicitIds = null)
+    {
+        if (_isDeleteDialogOpen) return;
+
+        var ids = explicitIds is { Count: > 0 } ? explicitIds.ToArray() : _vm.GetSelectedMediaIds();
+        if (ids.Length == 0) return;
+
+        _isDeleteDialogOpen = true;
+        try
+        {
+            string message;
+            if (ids.Length == 1)
+            {
+                var item = await _vm.ResolveMediaItemAsync(ids[0]);
+                var name = item?.FileName ?? "this item";
+                message = $"Are you sure you want to move \"{name}\" to the Recycle Bin?";
+            }
+            else
+            {
+                message = $"Are you sure you want to move {ids.Length:N0} selected items to the Recycle Bin?";
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = ids.Length == 1 ? "Delete File" : $"Delete {ids.Length:N0} Files",
+                Content = message,
+                PrimaryButtonText = "Move to Recycle Bin",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = RootGrid.XamlRoot
+            };
+
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            {
+                // Release active media player handle BEFORE recycling so locked videos move cleanly to Recycle Bin!
+                if (_vm.IsViewerMode && ids.Contains(_vm.SelectedMediaId))
+                {
+                    ViewerVideoPlayer.Source = null;
+                    ViewerPhotoImage.Source = null;
+                }
+
+                await _vm.DeleteMediaItemsAsync(ids);
+            }
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"Delete error: {ex.Message}";
+        }
+        finally
+        {
+            _isDeleteDialogOpen = false;
+        }
+    }
+
+    private static T? FindVisualAncestor<T>(DependencyObject? start) where T : DependencyObject
+    {
+        var cur = start;
+        while (cur is not null)
+        {
+            if (cur is T match) return match;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return null;
     }
 
     private void SyncSortComboFromViewModel()
@@ -1377,9 +1678,38 @@ public sealed partial class MainWindow : Window
         return false;
     }
 
+    private bool IsTextInputFocused()
+    {
+        var focused = FocusManager.GetFocusedElement(Content.XamlRoot) as DependencyObject;
+        while (focused is not null)
+        {
+            if (focused is TextBox or AutoSuggestBox or PasswordBox or NumberBox or RichEditBox)
+            {
+                return true;
+            }
+            focused = VisualTreeHelper.GetParent(focused);
+        }
+        return false;
+    }
+
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (SlideshowHost.Visibility == Visibility.Visible) return;
+
+        // Delete / Backspace -> confirm and move selected item(s) to Recycle Bin (both Gallery AND Single Media View!)
+        if ((e.Key == VirtualKey.Delete || e.Key == VirtualKey.Back) &&
+            !_isDeleteDialogOpen &&
+            !IsTextInputFocused() &&
+            (_vm.IsViewerMode || GalleryScrollViewer.Visibility == Visibility.Visible))
+        {
+            if (_vm.GetSelectedMediaIds().Length > 0)
+            {
+                e.Handled = true;
+                _ = ConfirmAndDeleteSelectedAsync();
+                return;
+            }
+        }
+
         if (_vm.IsViewerMode || GalleryScrollViewer.Visibility != Visibility.Visible) return;
         if (IsControlConsumingArrowsFocused()) return;
 

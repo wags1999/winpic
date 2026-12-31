@@ -706,6 +706,44 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
         }
     }
 
+    public async Task DeleteMediaByIdsAsync(IReadOnlyList<int> mediaIds, CancellationToken ct = default)
+    {
+        if (mediaIds.Count == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var delFts = conn.CreateCommand();
+            delFts.Transaction = tx;
+            delFts.CommandText = "DELETE FROM MediaSearchFts WHERE rowid = @id;";
+            var pFtsId = delFts.Parameters.Add("@id", SqliteType.Integer);
+            delFts.Prepare();
+
+            await using var delItem = conn.CreateCommand();
+            delItem.Transaction = tx;
+            delItem.CommandText = "DELETE FROM MediaItems WHERE MediaId = @id;";
+            var pItemId = delItem.Parameters.Add("@id", SqliteType.Integer);
+            delItem.Prepare();
+
+            foreach (var id in mediaIds.Distinct())
+            {
+                pFtsId.Value = id;
+                await delFts.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                pItemId.Value = id;
+                await delItem.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
     public async Task<int> PruneMissingFilesInFolderAsync(int folderId, IReadOnlySet<string> existingFileNames, CancellationToken ct = default)
     {
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
