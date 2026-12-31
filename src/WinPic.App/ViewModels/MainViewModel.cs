@@ -90,7 +90,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool IsViewerMode { get => _isViewerMode; set => SetProperty(ref _isViewerMode, value); }
 
     private bool _isInspectorVisible = true;
-    public bool IsInspectorVisible { get => _isInspectorVisible; set => SetProperty(ref _isInspectorVisible, value); }
+    public bool IsInspectorVisible
+    {
+        get => _isInspectorVisible;
+        set
+        {
+            if (SetProperty(ref _isInspectorVisible, value) && _initialized)
+            {
+                _ = PersistInspectorVisibilityAsync();
+            }
+        }
+    }
+
+    private double _leftSidebarWidth = 235;
+    public double LeftSidebarWidth
+    {
+        get => _leftSidebarWidth;
+        set => SetProperty(ref _leftSidebarWidth, Math.Clamp(value, 150, 520));
+    }
+
+    public async Task SaveLeftSidebarWidthAsync(double width)
+    {
+        LeftSidebarWidth = width;
+        if (!_initialized) return;
+        try
+        {
+            var cur = _settings.Current;
+            cur.LeftSidebarWidth = _leftSidebarWidth;
+            await _settings.SaveAsync(cur).ConfigureAwait(false);
+        }
+        catch { }
+    }
 
     private double _tileSize = 180;
     public double TileSize { get => _tileSize; set => SetProperty(ref _tileSize, value); }
@@ -411,6 +441,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _groupBy = _settings.Current.GalleryGroupBy;
             _groupDirection = _settings.Current.GalleryGroupDirection;
             _viewMode = _settings.Current.GalleryViewMode;
+            _isInspectorVisible = _settings.Current.IsInspectorVisible;
+            _leftSidebarWidth = Math.Clamp(_settings.Current.LeftSidebarWidth > 0 ? _settings.Current.LeftSidebarWidth : 235, 150, 520);
             await _catalog.InitializeAsync().ConfigureAwait(false);
             await _thumbCache.InitializeAsync().ConfigureAwait(false);
             _initialized = true;
@@ -420,6 +452,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(GroupDirection));
                 OnPropertyChanged(nameof(IsGroupedMode));
                 OnPropertyChanged(nameof(ViewMode));
+                OnPropertyChanged(nameof(IsInspectorVisible));
+                OnPropertyChanged(nameof(LeftSidebarWidth));
                 GroupOptionsChanged?.Invoke(this, EventArgs.Empty);
                 ViewModeChanged?.Invoke(this, EventArgs.Empty);
             });
@@ -795,6 +829,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private async Task PersistInspectorVisibilityAsync()
+    {
+        try
+        {
+            var cur = _settings.Current;
+            cur.IsInspectorVisible = _isInspectorVisible;
+            await _settings.SaveAsync(cur).ConfigureAwait(false);
+        }
+        catch { }
+    }
+
     private async Task PersistViewModeSettingAsync()
     {
         try
@@ -976,6 +1021,47 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _mediaDetailsCache.Set(mediaId, item, 1);
         }
         return item;
+    }
+
+    public bool TryGetCachedFilePath(int mediaId, out string? filePath)
+        => _mediaPathCache.TryGetValue(mediaId, out filePath);
+
+    public bool TryGetCachedMediaItem(int mediaId, out MediaItem? item)
+        => _mediaDetailsCache.TryGet(mediaId, out item);
+
+    /// <summary>
+    /// Resolves metadata for all currently visible tiles in ONE batched SQLite query instead of N separate queries.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<int, MediaItem>> ResolveMediaBatchAsync(IReadOnlyList<int> mediaIds, CancellationToken ct = default)
+    {
+        var result = new Dictionary<int, MediaItem>(mediaIds.Count);
+        var missing = new List<int>();
+
+        foreach (var id in mediaIds)
+        {
+            if (id <= 0 || result.ContainsKey(id)) continue;
+            if (_mediaDetailsCache.TryGet(id, out var cached))
+            {
+                result[id] = cached;
+            }
+            else
+            {
+                missing.Add(id);
+            }
+        }
+
+        if (missing.Count > 0)
+        {
+            var fetched = await _catalog.GetMediaBatchByIdsAsync(missing, ct).ConfigureAwait(false);
+            foreach (var (id, item) in fetched)
+            {
+                _mediaPathCache[id] = item.FilePath;
+                _mediaDetailsCache.Set(id, item, 1);
+                result[id] = item;
+            }
+        }
+
+        return result;
     }
 
     public async Task SetSingleItemRatingAsync(int mediaId, byte rating)

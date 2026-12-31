@@ -585,7 +585,9 @@ public static class Phase2Dialogs
                 OllamaModel = string.IsNullOrWhiteSpace(ollamaModelCombo.Text) ? "gemma3:4b" : ollamaModelCombo.Text.Trim(),
                 GalleryGroupBy = current.GalleryGroupBy,
                 GalleryGroupDirection = current.GalleryGroupDirection,
-                GalleryViewMode = current.GalleryViewMode
+                GalleryViewMode = current.GalleryViewMode,
+                IsInspectorVisible = current.IsInspectorVisible,
+                LeftSidebarWidth = current.LeftSidebarWidth
             };
             await vm.SettingsService.SaveAsync(updated);
             vm.StatusText = "Settings saved.";

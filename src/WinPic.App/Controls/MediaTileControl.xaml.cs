@@ -93,6 +93,48 @@ public sealed partial class MediaTileControl : UserControl
         }
     }
 
+    /// <summary>
+    /// Zero-I/O, zero-allocation fast bind used while dragging the scrollbar rapidly across thousands of photos.
+    /// Displays the instant placeholder, badges, selection border, and slot-level metadata without decoding bitmaps.
+    /// </summary>
+    public void BindPlaceholder(
+        MediaIndexSlot slot,
+        bool isSelected,
+        GalleryViewMode viewMode = GalleryViewMode.Thumbnails)
+    {
+        Reset();
+
+        _slot = slot;
+        _details = null;
+        _filePath = null;
+        _scheduler = null;
+        _viewMode = viewMode;
+        _currentRating = slot.Rating;
+        _currentCaption = string.Empty;
+
+        SetSelected(isSelected);
+        ApplyViewModeLayout();
+
+        PlaceholderIcon.Glyph = slot.MediaType switch
+        {
+            MediaType.Video => "\uE714",
+            MediaType.RawPhoto => "\uE722",
+            _ => "\uE91B"
+        };
+        PlaceholderIcon.Visibility = Visibility.Visible;
+
+        RawBadge.Visibility = slot.IsRaw ? Visibility.Visible : Visibility.Collapsed;
+        FlagBadge.Visibility = slot.Flag == MediaFlag.Pick ? Visibility.Visible : Visibility.Collapsed;
+        VideoDurationBadge.Visibility = slot.IsVideo ? Visibility.Visible : Visibility.Collapsed;
+        if (slot.IsVideo)
+        {
+            VideoDurationText.Text = FormatDuration(slot.DurationMs);
+        }
+
+        UpdateStarVisuals();
+        UpdateCaptionVisuals();
+    }
+
     public void BindSlot(
         MediaIndexSlot slot,
         string? filePath,
@@ -407,9 +449,8 @@ public sealed partial class MediaTileControl : UserControl
     {
         try
         {
-            var bytes = await Task.Run(
-                () => scheduler.GetThumbnailWebpAsync(mediaId, filePath, mediaType, 320, ct),
-                ct).ConfigureAwait(false);
+            // Direct async call (L2 packfile reads + BelowNormal worker pool — no extra threadpool Task.Run wrapper!)
+            var bytes = await scheduler.GetThumbnailWebpAsync(mediaId, filePath, mediaType, 320, ct).ConfigureAwait(false);
 
             if (ct.IsCancellationRequested || bytes is null) return;
 

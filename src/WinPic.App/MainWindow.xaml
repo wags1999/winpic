@@ -142,6 +142,13 @@
                     ValueChanged="OnTileSizeChanged"
                     ToolTipService.ToolTip="Thumbnail Size" />
                 <ToggleButton
+                    x:Name="FilterBarToggle"
+                    IsChecked="False"
+                    Click="OnToggleFilterBarClicked"
+                    ToolTipService.ToolTip="Show or Hide Filter Bar">
+                    <FontIcon Glyph="&#xE71C;" FontSize="14" />
+                </ToggleButton>
+                <ToggleButton
                     x:Name="InspectorToggle"
                     IsChecked="True"
                     Click="OnToggleInspectorClicked"
@@ -151,73 +158,144 @@
             </StackPanel>
         </Grid>
 
-        <!-- Multi-Faceted Find & Filter Ribbon -->
+        <!-- Multi-Faceted Find & Filter Ribbon (hidden by default; toggled via Funnel button) -->
         <Grid
+            x:Name="FilterBarGrid"
             Grid.Row="2"
-            Padding="12,5"
+            Visibility="Collapsed"
+            Padding="12,6"
             Background="{ThemeResource LayerFillColorAltBrush}"
             BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
             BorderThickness="0,0,0,1">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <FontIcon Glyph="&#xE71C;" FontSize="12" Opacity="0.7" VerticalAlignment="Center" />
+            <StackPanel Spacing="6">
+                <!-- Row A: Media Type, Rating, Flag, Date, Tag Search & Browse -->
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE71C;" FontSize="12" Opacity="0.7" VerticalAlignment="Center" />
 
-                <ComboBox x:Name="FilterTypeCombo" Width="105" SelectedIndex="0" SelectionChanged="OnFilterTypeChanged">
-                    <ComboBoxItem Content="All Types" Tag="All" />
-                    <ComboBoxItem Content="Photos" Tag="Photo" />
-                    <ComboBoxItem Content="Videos" Tag="Video" />
-                    <ComboBoxItem Content="RAW" Tag="RawPhoto" />
-                </ComboBox>
+                    <ComboBox x:Name="FilterTypeCombo" Width="105" SelectedIndex="0" SelectionChanged="OnFilterTypeChanged">
+                        <ComboBoxItem Content="All Types" Tag="All" />
+                        <ComboBoxItem Content="Photos" Tag="Photo" />
+                        <ComboBoxItem Content="Videos" Tag="Video" />
+                        <ComboBoxItem Content="RAW" Tag="RawPhoto" />
+                    </ComboBox>
 
-                <ComboBox x:Name="FilterRatingCombo" Width="115" SelectedIndex="0" SelectionChanged="OnFilterRatingChanged">
-                    <ComboBoxItem Content="Any Rating" Tag="Any" />
-                    <ComboBoxItem Content="Unrated" Tag="Unrated" />
-                    <ComboBoxItem Content="★ 1+" Tag="1" />
-                    <ComboBoxItem Content="★ 2+" Tag="2" />
-                    <ComboBoxItem Content="★ 3+" Tag="3" />
-                    <ComboBoxItem Content="★ 4+" Tag="4" />
-                    <ComboBoxItem Content="★ 5 Only" Tag="5" />
-                </ComboBox>
+                    <ComboBox x:Name="FilterRatingCombo" Width="115" SelectedIndex="0" SelectionChanged="OnFilterRatingChanged">
+                        <ComboBoxItem Content="Any Rating" Tag="Any" />
+                        <ComboBoxItem Content="Unrated" Tag="Unrated" />
+                        <ComboBoxItem Content="★ 1+" Tag="1" />
+                        <ComboBoxItem Content="★ 2+" Tag="2" />
+                        <ComboBoxItem Content="★ 3+" Tag="3" />
+                        <ComboBoxItem Content="★ 4+" Tag="4" />
+                        <ComboBoxItem Content="★ 5 Only" Tag="5" />
+                    </ComboBox>
 
-                <ComboBox x:Name="FilterFlagCombo" Width="110" SelectedIndex="0" SelectionChanged="OnFilterFlagChanged">
-                    <ComboBoxItem Content="Any Flag" Tag="Any" />
-                    <ComboBoxItem Content="Picked" Tag="Pick" />
-                    <ComboBoxItem Content="Rejected" Tag="Reject" />
-                    <ComboBoxItem Content="Unflagged" Tag="None" />
-                </ComboBox>
+                    <ComboBox x:Name="FilterFlagCombo" Width="110" SelectedIndex="0" SelectionChanged="OnFilterFlagChanged">
+                        <ComboBoxItem Content="Any Flag" Tag="Any" />
+                        <ComboBoxItem Content="Picked" Tag="Pick" />
+                        <ComboBoxItem Content="Rejected" Tag="Reject" />
+                        <ComboBoxItem Content="Unflagged" Tag="None" />
+                    </ComboBox>
 
-                <ComboBox x:Name="FilterDateCombo" Width="125" SelectedIndex="0" SelectionChanged="OnFilterDateChanged">
-                    <ComboBoxItem Content="Any Date" Tag="AnyTime" />
-                    <ComboBoxItem Content="Last 30 Days" Tag="Last30Days" />
-                    <ComboBoxItem Content="This Year" Tag="ThisYear" />
-                    <ComboBoxItem Content="Last Year" Tag="LastYear" />
-                </ComboBox>
+                    <ComboBox x:Name="FilterDateCombo" Width="125" SelectedIndex="0" SelectionChanged="OnFilterDateChanged">
+                        <ComboBoxItem Content="Any Date" Tag="AnyTime" />
+                        <ComboBoxItem Content="Last 30 Days" Tag="Last30Days" />
+                        <ComboBoxItem Content="This Year" Tag="ThisYear" />
+                        <ComboBoxItem Content="Last Year" Tag="LastYear" />
+                    </ComboBox>
 
-                <Button
-                    x:Name="TagLogicButton"
-                    Content="Tags: AND"
-                    Click="OnToggleTagLogicClicked"
-                    ToolTipService.ToolTip="Switch between matching ALL selected tags (AND) or ANY selected tag (OR)" />
+                    <Border Width="1" Height="22" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Margin="2,0" />
 
-                <!-- Active Tag Filter Chips -->
-                <StackPanel x:Name="ActiveTagChipsPanel" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" />
+                    <!-- Tag Filter Autocomplete (+ Include / NOT Exclude) -->
+                    <AutoSuggestBox
+                        x:Name="FilterTagSuggestBox"
+                        Width="185"
+                        PlaceholderText="Filter by tag..."
+                        TextChanged="OnFilterTagTextChanged"
+                        SuggestionChosen="OnFilterTagSuggestionChosen"
+                        QuerySubmitted="OnFilterTagQuerySubmitted"
+                        VerticalAlignment="Center" />
 
-                <Button
-                    x:Name="ClearFiltersButton"
-                    Content="Clear Filters"
+                    <Button
+                        Content="+ Tag"
+                        Padding="8,5"
+                        Click="OnIncludeTypedTagClicked"
+                        ToolTipService.ToolTip="Include this tag in filter" />
+
+                    <Button
+                        Content="NOT"
+                        Padding="8,5"
+                        Click="OnExcludeTypedTagClicked"
+                        ToolTipService.ToolTip="Exclude this tag from filter" />
+
+                    <!-- Hierarchical Tag Browser Flyout -->
+                    <DropDownButton x:Name="BrowseTagsDropDown" ToolTipService.ToolTip="Browse all tags (Click: +Include · Right-Click: NOT Exclude)">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                            <FontIcon Glyph="&#xE8EC;" FontSize="12" />
+                            <TextBlock Text="Tags" />
+                        </StackPanel>
+                        <DropDownButton.Flyout>
+                            <Flyout Opening="OnBrowseTagsFlyoutOpening" Placement="BottomEdgeAlignedLeft">
+                                <StackPanel Width="250" Spacing="6">
+                                    <TextBlock Text="Click: +Include · Right-click: NOT Exclude" FontSize="11" Opacity="0.65" />
+                                    <ListView
+                                        x:Name="BrowseTagsListView"
+                                        MaxHeight="300"
+                                        SelectionMode="None"
+                                        IsItemClickEnabled="True"
+                                        ItemClick="OnBrowseTagItemClicked"
+                                        RightTapped="OnBrowseTagRightTapped">
+                                        <ListView.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid Padding="2,3" Tag="{Binding FullPath}">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <FontIcon Glyph="&#xE8EC;" FontSize="11" Margin="0,0,6,0" Opacity="0.8" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding IndentedName}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Grid.Column="2" Text="{Binding ItemCount}" FontSize="11" Opacity="0.6" Margin="6,0,0,0" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListView.ItemTemplate>
+                                    </ListView>
+                                </StackPanel>
+                            </Flyout>
+                        </DropDownButton.Flyout>
+                    </DropDownButton>
+
+                    <Button
+                        x:Name="TagLogicButton"
+                        Content="Tags: AND"
+                        Click="OnToggleTagLogicClicked"
+                        ToolTipService.ToolTip="Switch between matching ALL selected tags (AND) or ANY selected tag (OR)" />
+
+                    <Button
+                        x:Name="ClearFiltersButton"
+                        Content="Clear Filters"
+                        Visibility="Collapsed"
+                        Click="OnClearFiltersClicked" />
+                </StackPanel>
+
+                <!-- Row B: Active Tag Filter Chips (auto-shown whenever 1+ tags are filtered) -->
+                <StackPanel
+                    x:Name="ActiveTagChipsPanel"
                     Visibility="Collapsed"
-                    Click="OnClearFiltersClicked" />
+                    Orientation="Horizontal"
+                    Spacing="6"
+                    Margin="20,0,0,0" />
             </StackPanel>
         </Grid>
 
         <!-- Three-Pane Main Workspace -->
         <Grid Grid.Row="3">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="235" />
+                <ColumnDefinition x:Name="SidebarColumn" Width="235" />
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition x:Name="InspectorColumn" Width="305" />
             </Grid.ColumnDefinitions>
 
-            <!-- LEFT NAVIGATION PANE (Fully Virtualized ListViews) -->
+            <!-- LEFT NAVIGATION PANE (Folders Browser Only) -->
             <Grid
                 Grid.Column="0"
                 Background="{ThemeResource LayerFillColorAltBrush}"
@@ -228,46 +306,24 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <StackPanel Grid.Row="0" Spacing="2" Margin="0,0,0,10">
-                    <TextBlock Text="LIBRARY" FontSize="11" FontWeight="SemiBold" Opacity="0.6" Margin="8,0,0,4" />
-                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavAllMediaClicked">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <FontIcon Glyph="&#xE91B;" FontSize="14" />
-                            <TextBlock Text="All Media" />
-                        </StackPanel>
-                    </Button>
-                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavFavoritesClicked">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <FontIcon Glyph="&#xE734;" FontSize="14" />
-                            <TextBlock Text="Favorites (4+ ★)" />
-                        </StackPanel>
-                    </Button>
-                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavFlaggedClicked">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <FontIcon Glyph="&#xE7C1;" FontSize="14" />
-                            <TextBlock Text="Flagged Picks" />
-                        </StackPanel>
-                    </Button>
-                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavVideosClicked">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <FontIcon Glyph="&#xE714;" FontSize="14" />
-                            <TextBlock Text="Videos" />
-                        </StackPanel>
-                    </Button>
-                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Background="Transparent" BorderThickness="0" Click="OnNavRawClicked">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <FontIcon Glyph="&#xE722;" FontSize="14" />
-                            <TextBlock Text="Camera RAW" />
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
+                <TextBlock Grid.Row="0" Text="FOLDERS" FontSize="11" FontWeight="SemiBold" Opacity="0.6" Margin="8,0,0,6" />
 
-                <!-- Folders Header & Virtualized ListView -->
-                <TextBlock Grid.Row="1" Text="FOLDERS" FontSize="11" FontWeight="SemiBold" Opacity="0.6" Margin="8,4,0,4" />
+                <Button
+                    Grid.Row="1"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Left"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    Margin="0,0,0,4"
+                    Click="OnNavAllMediaClicked">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <FontIcon Glyph="&#xE91B;" FontSize="14" />
+                        <TextBlock Text="All Folders" />
+                    </StackPanel>
+                </Button>
+
                 <ListView
                     x:Name="FoldersListView"
                     Grid.Row="2"
@@ -290,31 +346,15 @@
                     </ListView.ItemTemplate>
                 </ListView>
 
-                <!-- Hierarchical Tags Header & Virtualized ListView -->
-                <TextBlock Grid.Row="3" Text="TAGS (Click: +Include · Right-Click: NOT)" FontSize="10" FontWeight="SemiBold" Opacity="0.6" Margin="8,10,0,4" />
-                <ListView
-                    x:Name="TagsListView"
-                    Grid.Row="4"
-                    MaxHeight="210"
-                    SelectionMode="Single"
-                    ItemClick="OnTagItemClicked"
-                    RightTapped="OnTagListRightTapped"
-                    IsItemClickEnabled="True">
-                    <ListView.ItemTemplate>
-                        <DataTemplate>
-                            <Grid Padding="2,3" Tag="{Binding FullPath}">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <FontIcon Glyph="&#xE8EC;" FontSize="11" Margin="0,0,6,0" Opacity="0.8" />
-                                <TextBlock Grid.Column="1" Text="{Binding IndentedName}" FontSize="12" TextTrimming="CharacterEllipsis" />
-                                <TextBlock Grid.Column="2" Text="{Binding ItemCount}" FontSize="11" Opacity="0.6" Margin="6,0,0,0" />
-                            </Grid>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
+                <!-- Draggable Sidebar Width Splitter (double-click to reset to default width) -->
+                <controls:ColumnResizeSplitter
+                    x:Name="SidebarSplitter"
+                    Grid.RowSpan="3"
+                    Margin="0,-10,-8,-10"
+                    MinTargetWidth="150"
+                    MaxTargetWidth="520"
+                    DefaultTargetWidth="235"
+                    ToolTipService.ToolTip="Drag to resize folders sidebar (double-click to reset)" />
             </Grid>
 
             <!-- CENTER VIEWPORT: LOADING, EMPTY STATE, VIRTUALIZED GALLERY, OR SINGLE VIEWER -->
@@ -348,54 +388,51 @@
                     </StackPanel>
                 </StackPanel>
 
-                <!-- Virtualized Gallery Grid (Flat OR WPG Collapsible Groups) -->
+                <!-- Deterministic Virtualized Canvas Row Pool (zero ItemsRepeater/StackLayout -> zero 0x88000FA8 layout cycles!) -->
                 <ScrollViewer
                     x:Name="GalleryScrollViewer"
                     Visibility="Collapsed"
                     Padding="14,10"
                     Background="Transparent"
                     RightTapped="OnGalleryRightTapped"
-                    VerticalScrollBarVisibility="Auto"
+                    ViewChanged="OnGalleryScrollViewChanged"
+                    SizeChanged="OnGalleryScrollViewerSizeChanged"
+                    VerticalScrollBarVisibility="Visible"
                     HorizontalScrollBarVisibility="Disabled">
-                    <Grid>
-                        <!-- Flat ungrouped virtualized grid (Group by: None) -->
-                        <ItemsRepeater
-                            x:Name="GalleryRepeater"
-                            ElementPrepared="OnGalleryElementPrepared"
-                            ElementClearing="OnGalleryElementClearing">
-                            <ItemsRepeater.Layout>
-                                <UniformGridLayout
-                                    x:Name="GalleryGridLayout"
-                                    MinItemWidth="180"
-                                    MinItemHeight="180"
-                                    MinRowSpacing="4"
-                                    MinColumnSpacing="4"
-                                    ItemsStretch="Fill" />
-                            </ItemsRepeater.Layout>
-                            <ItemsRepeater.ItemTemplate>
-                                <DataTemplate>
-                                    <controls:MediaTileControl />
-                                </DataTemplate>
-                            </ItemsRepeater.ItemTemplate>
-                        </ItemsRepeater>
-
-                        <!-- Grouped virtualized grid (WPG collapsible headers + nested virtualized ItemsRepeaters) -->
-                        <ItemsRepeater
-                            x:Name="GroupedGalleryRepeater"
-                            Visibility="Collapsed"
-                            ElementPrepared="OnGroupSectionPrepared"
-                            ElementClearing="OnGroupSectionClearing">
-                            <ItemsRepeater.Layout>
-                                <StackLayout Spacing="16" />
-                            </ItemsRepeater.Layout>
-                            <ItemsRepeater.ItemTemplate>
-                                <DataTemplate>
-                                    <StackPanel Spacing="6" />
-                                </DataTemplate>
-                            </ItemsRepeater.ItemTemplate>
-                        </ItemsRepeater>
-                    </Grid>
+                    <Canvas
+                        x:Name="GalleryCanvas"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Top" />
                 </ScrollViewer>
+
+                <!-- Floating Scroll-Scrubbing Group Tooltip (moves on GPU via TranslateTransform with ZERO layout passes!) -->
+                <Border
+                    x:Name="ScrollGroupTooltip"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Top"
+                    Margin="0,14,26,0"
+                    Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}"
+                    BorderBrush="{ThemeResource SystemControlForegroundAccentBrush}"
+                    BorderThickness="2,1,1,1"
+                    CornerRadius="8"
+                    Padding="14,8">
+                    <Border.RenderTransform>
+                        <TranslateTransform x:Name="ScrollTooltipTransform" />
+                    </Border.RenderTransform>
+                    <StackPanel Spacing="1">
+                        <TextBlock
+                            x:Name="ScrollTooltipTitle"
+                            FontSize="16"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource SystemControlForegroundAccentBrush}" />
+                        <TextBlock
+                            x:Name="ScrollTooltipSubtitle"
+                            FontSize="11"
+                            Opacity="0.72" />
+                    </StackPanel>
+                </Border>
 
                 <!-- Single-Item Viewer (Photos + Hardware-Accelerated Video Player) -->
                 <Grid x:Name="ViewerPanel" Visibility="Collapsed" Background="#121212" RightTapped="OnViewerRightTapped">

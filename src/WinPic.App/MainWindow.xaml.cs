@@ -15,21 +15,49 @@ using WinPic.App.Controls;
 using WinPic.App.Dialogs;
 using WinPic.App.ViewModels;
 using WinPic.Core.Models;
+using WinPic.Core.Services;
 using DispatcherQueuePriority = Microsoft.UI.Dispatching.DispatcherQueuePriority;
 
 namespace WinPic.App;
 
 public sealed partial class MainWindow : Window
 {
+    private sealed class RowContainerVisual
+    {
+        public required Grid RootHost { get; init; }
+        public required Button HeaderButton { get; init; }
+        public required FontIcon Chevron { get; init; }
+        public required TextBlock TitleText { get; init; }
+        public required TextBlock CountText { get; init; }
+        public required Grid MediaStripGrid { get; init; }
+        public List<MediaTileControl> PooledTiles { get; } = new();
+        public int ConfiguredColumns { get; set; }
+        public int BoundRowIndex { get; set; } = -1;
+        public MediaGroupBucket? CurrentHeaderGroup { get; set; }
+    }
+
     private readonly MainViewModel _vm;
     private CancellationTokenSource? _viewerLoadCts;
-    private readonly HashSet<MediaTileControl> _realizedTiles = new();
-    private readonly HashSet<UniformGridLayout> _activeGroupLayouts = new();
-    private static DataTemplate? _sharedMediaTileTemplate;
+    private CancellationTokenSource? _hydrationCts;
+    private readonly Dictionary<MediaTileControl, MediaIndexSlot> _realizedTiles = new();
+    private readonly HashSet<MediaTileControl> _pendingHydrationTiles = new();
+    private readonly Dictionary<int, RowContainerVisual> _activeRowVisuals = new();
+    private readonly Stack<RowContainerVisual> _recycledRowPool = new();
+    private List<GalleryVisualRow> _galleryRows = [];
+    private int _currentColumnCount = 4;
+    private double _currentContentWidth = 800;
+    private bool _updatingVisibleRows;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _scrollSettleTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _microBatchTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _scrollTooltipHideTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _tileSizeDebounceTimer;
     private int _currentDecodedWidth;
     private int _currentDecodedHeight;
     private bool _suppressFilterEvents;
     private bool _isDeleteDialogOpen;
+    private bool _isFastScrolling;
+    private double _lastScrollOffset;
+    private long _lastScrollTimestamp;
 
     private static readonly GalleryViewMode[] AllViewModeMenuOptions =
     [
@@ -79,9 +107,42 @@ public sealed partial class MainWindow : Window
             action => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Normal, () => action()),
             action => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => action()));
 
-        GalleryRepeater.ItemsSource = _vm.Slots;
+        _scrollSettleTimer = DispatcherQueue.CreateTimer();
+        _scrollSettleTimer.Interval = TimeSpan.FromMilliseconds(110);
+        _scrollSettleTimer.IsRepeating = false;
+        _scrollSettleTimer.Tick += (_, _) =>
+        {
+            _isFastScrolling = false;
+            _ = HydratePendingTilesAsync();
+        };
+
+        _microBatchTimer = DispatcherQueue.CreateTimer();
+        _microBatchTimer.Interval = TimeSpan.FromMilliseconds(22);
+        _microBatchTimer.IsRepeating = false;
+        _microBatchTimer.Tick += (_, _) =>
+        {
+            if (!_isFastScrolling)
+            {
+                _ = HydratePendingTilesAsync();
+            }
+        };
+
+        _scrollTooltipHideTimer = DispatcherQueue.CreateTimer();
+        _scrollTooltipHideTimer.Interval = TimeSpan.FromMilliseconds(950);
+        _scrollTooltipHideTimer.IsRepeating = false;
+        _scrollTooltipHideTimer.Tick += (_, _) => ScrollGroupTooltip.Visibility = Visibility.Collapsed;
+
+        _tileSizeDebounceTimer = DispatcherQueue.CreateTimer();
+        _tileSizeDebounceTimer.Interval = TimeSpan.FromMilliseconds(75);
+        _tileSizeDebounceTimer.IsRepeating = false;
+        _tileSizeDebounceTimer.Tick += (_, _) => RebuildGalleryRows();
+
         FoldersListView.ItemsSource = _vm.WatchedFolders;
-        TagsListView.ItemsSource = _vm.TagHierarchy;
+
+        SidebarSplitter.CoordinateReference = RootGrid;
+        SidebarSplitter.GetCurrentWidth = () => SidebarColumn.ActualWidth > 0 ? SidebarColumn.ActualWidth : SidebarColumn.Width.Value;
+        SidebarSplitter.ApplyWidth = w => SidebarColumn.Width = new GridLength(Math.Round(w));
+        SidebarSplitter.DragCompleted = w => _ = _vm.SaveLeftSidebarWidthAsync(Math.Round(w));
 
         RebuildViewModeToolbarFlyout();
         UpdateViewModeLabel();
@@ -104,12 +165,11 @@ public sealed partial class MainWindow : Window
         {
             UpdateViewModeLabel();
             RebuildViewModeToolbarFlyout();
-            ApplyTileDimensionsToLayouts();
-            SyncGalleryViewMode(forceRefreshFlat: true);
+            RebuildGalleryRows();
         });
         _vm.MediaDetailsUpdated += (_, item) => DispatcherQueue.TryEnqueue(() =>
         {
-            foreach (var tile in _realizedTiles)
+            foreach (var tile in _realizedTiles.Keys)
             {
                 if (tile.MediaId == item.MediaId)
                 {
@@ -130,10 +190,22 @@ public sealed partial class MainWindow : Window
         _vm.SidebarUpdated += (_, _) => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
             FoldersListView.ItemsSource = _vm.WatchedFolders;
-            TagsListView.ItemsSource = _vm.TagHierarchy;
+            if (BrowseTagsListView is not null)
+            {
+                BrowseTagsListView.ItemsSource = _vm.TagHierarchy;
+            }
         });
 
-        Closed += (_, _) => _vm.Dispose();
+        Closed += (_, _) =>
+        {
+            _scrollSettleTimer.Stop();
+            _microBatchTimer.Stop();
+            _scrollTooltipHideTimer.Stop();
+            _tileSizeDebounceTimer.Stop();
+            _hydrationCts?.Cancel();
+            _hydrationCts?.Dispose();
+            _vm.Dispose();
+        };
         _ = InitializeAsync();
     }
 
@@ -186,6 +258,9 @@ public sealed partial class MainWindow : Window
                     InspectorPane.Visibility = _vm.IsInspectorVisible ? Visibility.Visible : Visibility.Collapsed;
                     InspectorToggle.IsChecked = _vm.IsInspectorVisible;
                     break;
+                case nameof(MainViewModel.LeftSidebarWidth):
+                    SidebarColumn.Width = new GridLength(Math.Clamp(_vm.LeftSidebarWidth, 150, 520));
+                    break;
                 case nameof(MainViewModel.SortDirection):
                     SortDirIcon.Glyph = _vm.SortDirection == SortDirection.Descending ? "\uE74B" : "\uE74A";
                     break;
@@ -205,6 +280,7 @@ public sealed partial class MainWindow : Window
         }
         else if (_vm.IsViewerMode)
         {
+            ScrollGroupTooltip.Visibility = Visibility.Collapsed;
             LoadingLibraryPanel.Visibility = Visibility.Collapsed;
             LoadingLibraryRing.IsActive = false;
             EmptyStatePanel.Visibility = Visibility.Collapsed;
@@ -300,6 +376,9 @@ public sealed partial class MainWindow : Window
         ClearFiltersButton.Visibility = _vm.HasActiveFacetFilters ? Visibility.Visible : Visibility.Collapsed;
 
         ActiveTagChipsPanel.Children.Clear();
+        ActiveTagChipsPanel.Visibility = (_vm.IncludedTagFilters.Count > 0 || _vm.ExcludedTagFilters.Count > 0)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
         foreach (var tag in _vm.IncludedTagFilters)
         {
@@ -330,12 +409,54 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnGalleryElementPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
-    {
-        if (args.Element is not MediaTileControl tile) return;
-        if (args.Index < 0 || args.Index >= _vm.Slots.Count) return;
+    private void OnTileRatingChanged(int mediaId, byte rating) => _ = _vm.SetSingleItemRatingAsync(mediaId, rating);
+    private void OnTileCaptionChanged(int mediaId, string caption) => _ = _vm.SetSingleItemCaptionAsync(mediaId, caption);
 
-        AttachAndBindTile(tile, _vm.Slots[args.Index]);
+    private async Task HydratePendingTilesAsync()
+    {
+        if (_pendingHydrationTiles.Count == 0 || _isFastScrolling) return;
+
+        // Snapshot only tiles that are STILL realized in the viewport
+        var snapshot = new List<(MediaTileControl Tile, MediaIndexSlot Slot)>(_pendingHydrationTiles.Count);
+        foreach (var tile in _pendingHydrationTiles)
+        {
+            if (_realizedTiles.TryGetValue(tile, out var slot) && tile.Tag is int id && id == slot.MediaId)
+            {
+                snapshot.Add((tile, slot));
+            }
+        }
+        _pendingHydrationTiles.Clear();
+        if (snapshot.Count == 0) return;
+
+        _hydrationCts?.Cancel();
+        _hydrationCts?.Dispose();
+        _hydrationCts = new CancellationTokenSource();
+        var ct = _hydrationCts.Token;
+        var mode = _vm.ViewMode;
+
+        try
+        {
+            var ids = snapshot.Select(s => s.Slot.MediaId).Distinct().ToArray();
+            var detailsMap = await _vm.ResolveMediaBatchAsync(ids, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return;
+
+            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+            {
+                if (ct.IsCancellationRequested || _isFastScrolling) return;
+                foreach (var (tile, slot) in snapshot)
+                {
+                    if (_realizedTiles.TryGetValue(tile, out var currentSlot) &&
+                        currentSlot.MediaId == slot.MediaId &&
+                        tile.Tag is int expectedId && expectedId == slot.MediaId &&
+                        detailsMap.TryGetValue(slot.MediaId, out var details))
+                    {
+                        tile.BindSlot(slot, details.FilePath, _vm.IsMediaSelected(slot.MediaId), _vm.ThumbnailScheduler, mode, mode == GalleryViewMode.Thumbnails ? null : details);
+                    }
+                }
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch { }
     }
 
     private void AttachAndBindTile(MediaTileControl tile, MediaIndexSlot slot)
@@ -350,63 +471,142 @@ public sealed partial class MainWindow : Window
         tile.TileRatingChanged += OnTileRatingChanged;
         tile.TileCaptionChanged += OnTileCaptionChanged;
 
-        _realizedTiles.Add(tile);
+        _realizedTiles[tile] = slot;
         tile.Tag = slot.MediaId;
 
-        _ = BindTileAsync(tile, slot);
-    }
+        var mode = _vm.ViewMode;
+        var isSelected = _vm.IsMediaSelected(slot.MediaId);
 
-    private void OnTileRatingChanged(int mediaId, byte rating) => _ = _vm.SetSingleItemRatingAsync(mediaId, rating);
-    private void OnTileCaptionChanged(int mediaId, string caption) => _ = _vm.SetSingleItemCaptionAsync(mediaId, caption);
-
-    private async Task BindTileAsync(MediaTileControl tile, MediaIndexSlot slot)
-    {
-        try
+        // During rapid scrollbar thumb dragging, paint ONLY lightweight placeholders (0 SQLite, 0 BitmapImage allocations)
+        // and defer hydration until scroll settles (~110 ms), preventing GPU/COM exhaustion and UI freezes!
+        if (_isFastScrolling)
         {
-            var mode = _vm.ViewMode;
-            string? path;
-            MediaItem? details = null;
-
-            if (mode == GalleryViewMode.Thumbnails)
-            {
-                path = await _vm.ResolveFilePathAsync(slot.MediaId).ConfigureAwait(false);
-            }
-            else
-            {
-                details = await _vm.ResolveMediaItemAsync(slot.MediaId).ConfigureAwait(false);
-                path = details?.FilePath;
-            }
-
-            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
-            {
-                if (_realizedTiles.Contains(tile) && tile.Tag is int expectedId && expectedId == slot.MediaId)
-                {
-                    tile.BindSlot(slot, path, _vm.IsMediaSelected(slot.MediaId), _vm.ThumbnailScheduler, mode, details);
-                }
-            });
+            tile.BindPlaceholder(slot, isSelected, mode);
+            _pendingHydrationTiles.Add(tile);
+            return;
         }
-        catch { }
-    }
 
-    private void OnGalleryElementClearing(ItemsRepeater sender, ItemsRepeaterElementClearingEventArgs args)
-    {
-        if (args.Element is MediaTileControl tile)
+        // Fast zero-SQLite path when file path / details are already in RAM cache
+        if (mode == GalleryViewMode.Thumbnails && _vm.TryGetCachedFilePath(slot.MediaId, out var cachedPath))
         {
-            _realizedTiles.Remove(tile);
-            tile.Tag = null;
-            tile.Reset();
+            _pendingHydrationTiles.Remove(tile);
+            tile.BindSlot(slot, cachedPath, isSelected, _vm.ThumbnailScheduler, mode, details: null);
+            return;
+        }
+
+        if (mode != GalleryViewMode.Thumbnails && _vm.TryGetCachedMediaItem(slot.MediaId, out var cachedDetails) && cachedDetails is not null)
+        {
+            _pendingHydrationTiles.Remove(tile);
+            tile.BindSlot(slot, cachedDetails.FilePath, isSelected, _vm.ThumbnailScheduler, mode, cachedDetails);
+            return;
+        }
+
+        // Otherwise show instant placeholder and micro-batch all visible uncached tiles into ONE SQLite query!
+        tile.BindPlaceholder(slot, isSelected, mode);
+        _pendingHydrationTiles.Add(tile);
+        if (!_microBatchTimer.IsRunning)
+        {
+            _microBatchTimer.Start();
         }
     }
 
     private void UpdateTileSelectionVisuals()
     {
-        foreach (var tile in _realizedTiles)
+        foreach (var tile in _realizedTiles.Keys)
         {
             if (tile.MediaId > 0)
             {
                 tile.SetSelected(_vm.IsMediaSelected(tile.MediaId));
             }
         }
+    }
+
+    private void OnGalleryScrollViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+    {
+        var offset = GalleryScrollViewer.VerticalOffset;
+        var now = Stopwatch.GetTimestamp();
+        var deltaPx = Math.Abs(offset - _lastScrollOffset);
+        var elapsedMs = _lastScrollTimestamp > 0 ? (now - _lastScrollTimestamp) * 1000.0 / Stopwatch.Frequency : 999.0;
+        _lastScrollOffset = offset;
+        _lastScrollTimestamp = now;
+
+        // Detect rapid thumb dragging or large scroll jumps (> 260 px jump or > 2.2 px/ms velocity)
+        var velocityPxPerMs = elapsedMs > 1 ? deltaPx / elapsedMs : deltaPx;
+        if (deltaPx > 260 || (e.IsIntermediate && velocityPxPerMs > 2.2))
+        {
+            _isFastScrolling = true;
+            _hydrationCts?.Cancel();
+            _scrollSettleTimer.Stop();
+            _scrollSettleTimer.Start();
+        }
+        else if (_isFastScrolling && !e.IsIntermediate)
+        {
+            _scrollSettleTimer.Stop();
+            _isFastScrolling = false;
+            _ = HydratePendingTilesAsync();
+        }
+
+        UpdateVisibleCanvasRows();
+        UpdateScrollGroupTooltip(offset);
+    }
+
+    private void UpdateScrollGroupTooltip(double verticalOffset)
+    {
+        var scrollable = GalleryScrollViewer.ScrollableHeight;
+        if (scrollable <= 60 || _galleryRows.Count == 0)
+        {
+            ScrollGroupTooltip.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var rowIdx = GalleryRowBuilder.FindRowIndexAtOffset(_galleryRows, verticalOffset);
+        if (rowIdx < 0 || rowIdx >= _galleryRows.Count) return;
+
+        var row = _galleryRows[rowIdx];
+        string title;
+        string subtitle;
+
+        if (row.Group is not null)
+        {
+            title = row.Group.Title;
+            subtitle = $"{row.Group.Count:N0} {(row.Group.Count == 1 ? "item" : "items")} · Group {row.GroupIndex + 1:N0} of {row.TotalGroupCount:N0}";
+        }
+        else if (row.SourceSlots is { Length: > 0 } && row.StartSlotIndex < row.SourceSlots.Length)
+        {
+            var slot = row.SourceSlots[row.StartSlotIndex];
+            if (slot.DateTakenUtcTicks > 0)
+            {
+                var dt = slot.DateTakenUtc.ToLocalTime();
+                title = dt.ToString("MMMM yyyy", CultureInfo.CurrentCulture);
+                subtitle = $"Item {row.StartSlotIndex + 1:N0} of {row.SourceSlots.Length:N0}";
+            }
+            else
+            {
+                title = $"Item {row.StartSlotIndex + 1:N0}";
+                subtitle = $"of {row.SourceSlots.Length:N0}";
+            }
+        }
+        else
+        {
+            return;
+        }
+
+        ScrollTooltipTitle.Text = title;
+        ScrollTooltipSubtitle.Text = subtitle;
+
+        // Pure GPU TranslateTransform positioning (ZERO Measure/Arrange layout passes triggered during scrolling!)
+        var viewH = GalleryScrollViewer.ViewportHeight > 0 ? GalleryScrollViewer.ViewportHeight : GalleryScrollViewer.ActualHeight;
+        var ratio = Math.Clamp(verticalOffset / scrollable, 0.0, 1.0);
+        var usableH = Math.Max(20.0, viewH - 84.0);
+        ScrollTooltipTransform.Y = ratio * usableH;
+
+        if (ScrollGroupTooltip.Visibility != Visibility.Visible)
+        {
+            ScrollGroupTooltip.Visibility = Visibility.Visible;
+        }
+
+        _scrollTooltipHideTimer.Stop();
+        _scrollTooltipHideTimer.Start();
     }
 
     // --- Windows Photo Gallery "View" & "Group By" Menus ---
@@ -448,18 +648,37 @@ public sealed partial class MainWindow : Window
         };
     }
 
-    private void ApplyTileDimensionsToLayouts()
+    private double GetGalleryContentWidth()
     {
-        if (GalleryGridLayout is null) return;
-        var baseSize = TileSizeSlider?.Value ?? 180;
-        var (w, h) = ComputeTileDimensions(baseSize);
-        GalleryGridLayout.MinItemWidth = w;
-        GalleryGridLayout.MinItemHeight = h;
+        var w = GalleryScrollViewer.ViewportWidth > 0
+            ? GalleryScrollViewer.ViewportWidth - 32
+            : GalleryScrollViewer.ActualWidth - 48;
+        return Math.Max(220.0, w);
+    }
 
-        foreach (var layout in _activeGroupLayouts)
+    private void OnGalleryScrollViewerSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var nextWidth = GetGalleryContentWidth();
+        var nextCols = GetGalleryColumnCount();
+        if (nextCols != _currentColumnCount && _vm.Slots.Count > 0)
         {
-            layout.MinItemWidth = w;
-            layout.MinItemHeight = h;
+            RebuildGalleryRows();
+            return;
+        }
+
+        if (Math.Abs(nextWidth - _currentContentWidth) > 0.5)
+        {
+            _currentContentWidth = nextWidth;
+            GalleryCanvas.Width = nextWidth;
+            foreach (var visual in _activeRowVisuals.Values)
+            {
+                visual.RootHost.Width = nextWidth;
+            }
+        }
+
+        if (_galleryRows.Count > 0)
+        {
+            UpdateVisibleCanvasRows();
         }
     }
 
@@ -886,82 +1105,142 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void SyncGalleryViewMode(bool forceRefreshFlat = false)
+    private void SyncGalleryViewMode() => RebuildGalleryRows();
+
+    private void RebuildGalleryRows()
     {
+        _hydrationCts?.Cancel();
+        _pendingHydrationTiles.Clear();
+
+        // Recycle all currently active rows cleanly back into the pool (never remove XAML children during scroll!)
+        foreach (var visual in _activeRowVisuals.Values)
+        {
+            RecycleRowVisual(visual);
+        }
+        _activeRowVisuals.Clear();
+
+        foreach (var tile in _realizedTiles.Keys)
+        {
+            tile.Tag = null;
+            tile.Reset();
+        }
         _realizedTiles.Clear();
-        _activeGroupLayouts.Clear();
-        ApplyTileDimensionsToLayouts();
 
-        if (_vm.IsGroupedMode && _vm.Groups.Count > 0)
-        {
-            GalleryRepeater.Visibility = Visibility.Collapsed;
-            GroupedGalleryRepeater.Visibility = Visibility.Visible;
-            GroupedGalleryRepeater.ItemsSource = null;
-            GroupedGalleryRepeater.ItemsSource = _vm.Groups;
-        }
-        else
-        {
-            GroupedGalleryRepeater.ItemsSource = null;
-            GroupedGalleryRepeater.Visibility = Visibility.Collapsed;
-            GalleryRepeater.Visibility = Visibility.Visible;
-            if (forceRefreshFlat)
-            {
-                GalleryRepeater.ItemsSource = null;
-                GalleryRepeater.ItemsSource = _vm.Slots;
-            }
-        }
+        var (_, tileH) = ComputeTileDimensions(TileSizeSlider?.Value ?? 180);
+        _currentContentWidth = GetGalleryContentWidth();
+        _currentColumnCount = GetGalleryColumnCount();
 
+        _galleryRows = GalleryRowBuilder.BuildRows(
+            _vm.IsGroupedMode && _vm.Groups.Count > 0,
+            _vm.Groups,
+            _vm.Slots.AsSpan(),
+            _currentColumnCount,
+            tileH);
+
+        // Fixed exact extent set ONCE — never fluctuates during scrolling, guaranteeing zero 0x88000FA8 layout cycles!
+        GalleryCanvas.Width = _currentContentWidth;
+        GalleryCanvas.Height = GalleryRowBuilder.ComputeTotalHeight(_galleryRows);
+
+        UpdateVisibleCanvasRows();
         RebuildGroupByToolbarFlyout();
     }
 
-    private static DataTemplate GetSharedMediaTileTemplate()
+    private void UpdateVisibleCanvasRows()
     {
-        _sharedMediaTileTemplate ??= (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(
-            """
-            <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                          xmlns:controls="using:WinPic.App.Controls">
-                <controls:MediaTileControl />
-            </DataTemplate>
-            """);
-        return _sharedMediaTileTemplate;
+        if (_updatingVisibleRows) return;
+        _updatingVisibleRows = true;
+        try
+        {
+            if (_galleryRows.Count == 0)
+            {
+                foreach (var visual in _activeRowVisuals.Values)
+                {
+                    RecycleRowVisual(visual);
+                }
+                _activeRowVisuals.Clear();
+                return;
+            }
+
+            var viewportTop = GalleryScrollViewer.VerticalOffset;
+            var viewportH = GalleryScrollViewer.ViewportHeight > 0
+                ? GalleryScrollViewer.ViewportHeight
+                : (GalleryScrollViewer.ActualHeight > 0 ? GalleryScrollViewer.ActualHeight : 800.0);
+
+            const double overscanPx = 240.0;
+            var minY = Math.Max(0.0, viewportTop - overscanPx);
+            var maxY = viewportTop + viewportH + overscanPx;
+
+            var firstRow = GalleryRowBuilder.FindRowIndexAtOffset(_galleryRows, minY);
+            if (firstRow < 0) firstRow = 0;
+            while (firstRow > 0 && _galleryRows[firstRow - 1].TopY + _galleryRows[firstRow - 1].RowHeight >= minY)
+            {
+                firstRow--;
+            }
+
+            var lastRow = firstRow;
+            while (lastRow + 1 < _galleryRows.Count && _galleryRows[lastRow + 1].TopY <= maxY)
+            {
+                lastRow++;
+            }
+
+            // 1. Recycle rows that scrolled outside [firstRow .. lastRow]
+            List<int>? toRemove = null;
+            foreach (var rowIdx in _activeRowVisuals.Keys)
+            {
+                if (rowIdx < firstRow || rowIdx > lastRow)
+                {
+                    toRemove ??= new List<int>(8);
+                    toRemove.Add(rowIdx);
+                }
+            }
+            if (toRemove is not null)
+            {
+                foreach (var rowIdx in toRemove)
+                {
+                    var visual = _activeRowVisuals[rowIdx];
+                    _activeRowVisuals.Remove(rowIdx);
+                    RecycleRowVisual(visual);
+                }
+            }
+
+            // 2. Realize and position newly visible rows from our fixed pool
+            for (var r = firstRow; r <= lastRow; r++)
+            {
+                if (_activeRowVisuals.ContainsKey(r)) continue;
+
+                var visual = _recycledRowPool.Count > 0 ? _recycledRowPool.Pop() : CreateRowContainerVisual();
+                BindRowVisual(visual, r, _galleryRows[r]);
+                _activeRowVisuals[r] = visual;
+            }
+        }
+        finally
+        {
+            _updatingVisibleRows = false;
+        }
     }
 
-    private void OnGroupSectionPrepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    private RowContainerVisual CreateRowContainerVisual()
     {
-        if (args.Element is not StackPanel container) return;
-        if (args.Index < 0 || args.Index >= _vm.Groups.Count) return;
-
-        var group = _vm.Groups[args.Index];
-        container.Children.Clear();
-        container.Tag = null;
-
-        // 1. WPG-style clickable group header: "⌄ May 2026  (6 items)"
         var chevron = new FontIcon
         {
-            Glyph = group.IsExpanded ? "\uE70D" : "\uE76C",
             FontSize = 12,
             Opacity = 0.75,
             VerticalAlignment = VerticalAlignment.Center
         };
-
         var titleText = new TextBlock
         {
-            Text = group.Title,
             FontSize = 22,
             FontWeight = Microsoft.UI.Text.FontWeights.Light,
             Foreground = (Brush)Application.Current.Resources["SystemControlForegroundAccentBrush"],
             VerticalAlignment = VerticalAlignment.Center
         };
-
         var countText = new TextBlock
         {
-            Text = $"({group.Count:N0} {(group.Count == 1 ? "item" : "items")})",
             FontSize = 12,
             Opacity = 0.6,
             VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(4, 0, 0, 4)
         };
-
         var headerRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -977,29 +1256,50 @@ public sealed partial class MainWindow : Window
             Content = headerRow,
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0),
-            Padding = new Thickness(4, 2, 10, 4),
-            HorizontalAlignment = HorizontalAlignment.Left
+            Padding = new Thickness(4, 2, 10, 2),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom
         };
-        if (!string.IsNullOrEmpty(group.Subtitle))
-        {
-            ToolTipService.SetToolTip(headerButton, group.Subtitle);
-        }
 
-        // Right-click menu on a group header (Select all in group, Expand/Collapse)
-        headerButton.RightTapped += (s, rtArgs) =>
+        var stripGrid = new Grid { ColumnSpacing = 4 };
+        var rootHost = new Grid { Visibility = Visibility.Collapsed };
+        rootHost.Children.Add(headerButton);
+        rootHost.Children.Add(stripGrid);
+
+        var visual = new RowContainerVisual
         {
+            RootHost = rootHost,
+            HeaderButton = headerButton,
+            Chevron = chevron,
+            TitleText = titleText,
+            CountText = countText,
+            MediaStripGrid = stripGrid
+        };
+
+        headerButton.Click += (_, _) =>
+        {
+            var g = visual.CurrentHeaderGroup;
+            if (g is null) return;
+            _vm.SetGroupExpanded(g, !g.IsExpanded);
+            RebuildGalleryRows();
+        };
+
+        headerButton.RightTapped += (_, rtArgs) =>
+        {
+            var g = visual.CurrentHeaderGroup;
+            if (g is null) return;
             rtArgs.Handled = true;
             var headerFlyout = new MenuFlyout();
 
-            var selGroup = new MenuFlyoutItem { Text = $"Select all in \"{group.Title}\" ({group.Count:N0})" };
-            selGroup.Click += (_, _) => _ = _vm.SelectGroupItemsAsync(group, additive: false);
+            var selGroup = new MenuFlyoutItem { Text = $"Select all in \"{g.Title}\" ({g.Count:N0})" };
+            selGroup.Click += (_, _) => _ = _vm.SelectGroupItemsAsync(g, additive: false);
             headerFlyout.Items.Add(selGroup);
 
-            var toggleOne = new MenuFlyoutItem { Text = group.IsExpanded ? "Collapse group" : "Expand group" };
+            var toggleOne = new MenuFlyoutItem { Text = g.IsExpanded ? "Collapse group" : "Expand group" };
             toggleOne.Click += (_, _) =>
             {
-                _vm.SetGroupExpanded(group, !group.IsExpanded);
-                SyncGalleryViewMode();
+                _vm.SetGroupExpanded(g, !g.IsExpanded);
+                RebuildGalleryRows();
             };
             headerFlyout.Items.Add(toggleOne);
 
@@ -1012,77 +1312,108 @@ public sealed partial class MainWindow : Window
             headerFlyout.Items.Add(expAll);
             headerFlyout.Items.Add(colAll);
 
-            headerFlyout.ShowAt(headerButton, rtArgs.GetPosition(headerButton));
+            headerFlyout.ShowAt(visual.HeaderButton, rtArgs.GetPosition(visual.HeaderButton));
         };
 
-        // 2. Inner virtualized ItemsRepeater for this group's tiles
-        var (tileW, tileH) = ComputeTileDimensions(TileSizeSlider?.Value ?? 180);
-        var layout = new UniformGridLayout
-        {
-            MinItemWidth = tileW,
-            MinItemHeight = tileH,
-            MinRowSpacing = 4,
-            MinColumnSpacing = 4,
-            ItemsStretch = UniformGridLayoutItemsStretch.Fill
-        };
-        _activeGroupLayouts.Add(layout);
+        GalleryCanvas.Children.Add(rootHost);
+        return visual;
+    }
 
-        var innerRepeater = new ItemsRepeater
-        {
-            Layout = layout,
-            ItemTemplate = GetSharedMediaTileTemplate(),
-            Visibility = group.IsExpanded ? Visibility.Visible : Visibility.Collapsed
-        };
+    private void BindRowVisual(RowContainerVisual visual, int rowIndex, GalleryVisualRow row)
+    {
+        visual.BoundRowIndex = rowIndex;
+        visual.RootHost.Width = _currentContentWidth;
+        visual.RootHost.Height = row.RowHeight;
+        Canvas.SetLeft(visual.RootHost, 0);
+        Canvas.SetTop(visual.RootHost, row.TopY);
+        visual.RootHost.Visibility = Visibility.Visible;
 
-        innerRepeater.ElementPrepared += (_, e) =>
+        if (row.Kind == GalleryRowKind.GroupHeader && row.Group is not null)
         {
-            if (e.Element is not MediaTileControl tile) return;
-            if (e.Index < 0 || e.Index >= group.Slots.Length) return;
-            AttachAndBindTile(tile, group.Slots[e.Index]);
-        };
+            ReleaseRowTiles(visual);
+            visual.CurrentHeaderGroup = row.Group;
+            visual.HeaderButton.Visibility = Visibility.Visible;
+            visual.MediaStripGrid.Visibility = Visibility.Collapsed;
 
-        innerRepeater.ElementClearing += (_, e) =>
+            visual.Chevron.Glyph = row.Group.IsExpanded ? "\uE70D" : "\uE76C";
+            visual.TitleText.Text = row.Group.Title;
+            visual.CountText.Text = $"({row.Group.Count:N0} {(row.Group.Count == 1 ? "item" : "items")})";
+            ToolTipService.SetToolTip(visual.HeaderButton, string.IsNullOrEmpty(row.Group.Subtitle) ? null : row.Group.Subtitle);
+        }
+        else
         {
-            if (e.Element is MediaTileControl tile)
+            visual.CurrentHeaderGroup = null;
+            visual.HeaderButton.Visibility = Visibility.Collapsed;
+            visual.MediaStripGrid.Visibility = Visibility.Visible;
+
+            EnsureStripColumns(visual, row.ColumnCount);
+            var slots = row.SourceSlots;
+            for (var c = 0; c < visual.PooledTiles.Count; c++)
             {
-                _realizedTiles.Remove(tile);
+                var tile = visual.PooledTiles[c];
+                if (slots is not null && c < row.SlotCount && row.StartSlotIndex + c < slots.Length)
+                {
+                    tile.Visibility = Visibility.Visible;
+                    AttachAndBindTile(tile, slots[row.StartSlotIndex + c]);
+                }
+                else
+                {
+                    _realizedTiles.Remove(tile);
+                    _pendingHydrationTiles.Remove(tile);
+                    tile.Tag = null;
+                    tile.Reset();
+                    tile.Visibility = Visibility.Collapsed;
+                }
+            }
+        }
+    }
+
+    private void RecycleRowVisual(RowContainerVisual visual)
+    {
+        visual.BoundRowIndex = -1;
+        visual.CurrentHeaderGroup = null;
+        ReleaseRowTiles(visual);
+        visual.RootHost.Visibility = Visibility.Collapsed;
+        _recycledRowPool.Push(visual);
+    }
+
+    private static void EnsureStripColumns(RowContainerVisual visual, int columns)
+    {
+        if (visual.ConfiguredColumns == columns) return;
+
+        visual.MediaStripGrid.ColumnDefinitions.Clear();
+        for (var i = 0; i < columns; i++)
+        {
+            visual.MediaStripGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        }
+
+        while (visual.PooledTiles.Count < columns)
+        {
+            var tile = new MediaTileControl();
+            Grid.SetColumn(tile, visual.PooledTiles.Count);
+            visual.PooledTiles.Add(tile);
+            visual.MediaStripGrid.Children.Add(tile);
+        }
+
+        for (var i = 0; i < visual.PooledTiles.Count; i++)
+        {
+            visual.PooledTiles[i].Visibility = i < columns ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        visual.ConfiguredColumns = columns;
+    }
+
+    private void ReleaseRowTiles(RowContainerVisual visual)
+    {
+        for (var i = 0; i < visual.PooledTiles.Count; i++)
+        {
+            var tile = visual.PooledTiles[i];
+            if (_realizedTiles.Remove(tile) || tile.MediaId != 0)
+            {
+                _pendingHydrationTiles.Remove(tile);
                 tile.Tag = null;
                 tile.Reset();
             }
-        };
-
-        if (group.IsExpanded)
-        {
-            innerRepeater.ItemsSource = group.Slots;
-        }
-
-        headerButton.Click += (_, _) =>
-        {
-            var nextExpanded = !group.IsExpanded;
-            _vm.SetGroupExpanded(group, nextExpanded);
-            chevron.Glyph = nextExpanded ? "\uE70D" : "\uE76C";
-            innerRepeater.Visibility = nextExpanded ? Visibility.Visible : Visibility.Collapsed;
-            if (nextExpanded && innerRepeater.ItemsSource is null)
-            {
-                innerRepeater.ItemsSource = group.Slots;
-            }
-        };
-
-        container.Tag = layout;
-        container.Children.Add(headerButton);
-        container.Children.Add(innerRepeater);
-    }
-
-    private void OnGroupSectionClearing(ItemsRepeater sender, ItemsRepeaterElementClearingEventArgs args)
-    {
-        if (args.Element is StackPanel container)
-        {
-            if (container.Tag is UniformGridLayout layout)
-            {
-                _activeGroupLayouts.Remove(layout);
-            }
-            container.Tag = null;
-            container.Children.Clear();
         }
     }
 
@@ -1375,6 +1706,8 @@ public sealed partial class MainWindow : Window
             FilterRatingCombo.SelectedIndex = 0;
             FilterFlagCombo.SelectedIndex = 0;
             FilterDateCombo.SelectedIndex = 0;
+            FilterTagSuggestBox.Text = string.Empty;
+            FilterTagSuggestBox.ItemsSource = null;
             SearchBox.Text = string.Empty;
         }
         finally
@@ -1382,6 +1715,89 @@ public sealed partial class MainWindow : Window
             _suppressFilterEvents = false;
         }
         _vm.ClearAllFacetFilters();
+    }
+
+    private void OnFilterTagTextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
+        {
+            var alreadyFiltered = _vm.IncludedTagFilters.Concat(_vm.ExcludedTagFilters).ToArray();
+            sender.ItemsSource = TagSuggestionHelper.GetSuggestions(
+                sender.Text,
+                _vm.TagHierarchy,
+                alreadyFiltered,
+                commaSeparated: false);
+        }
+    }
+
+    private void OnFilterTagSuggestionChosen(AutoSuggestBox sender, AutoSuggestBoxSuggestionChosenEventArgs args)
+    {
+        if (args.SelectedItem is string chosen)
+        {
+            sender.Text = chosen;
+        }
+    }
+
+    private void OnFilterTagQuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        var tag = (args.ChosenSuggestion as string) ?? sender.Text;
+        if (string.IsNullOrWhiteSpace(tag)) return;
+        _vm.AddTagFilterChip(tag.Trim(), exclude: false);
+        sender.Text = string.Empty;
+        sender.ItemsSource = null;
+    }
+
+    private void OnIncludeTypedTagClicked(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(FilterTagSuggestBox.Text)) return;
+        _vm.AddTagFilterChip(FilterTagSuggestBox.Text.Trim(), exclude: false);
+        FilterTagSuggestBox.Text = string.Empty;
+        FilterTagSuggestBox.ItemsSource = null;
+    }
+
+    private void OnExcludeTypedTagClicked(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(FilterTagSuggestBox.Text)) return;
+        _vm.AddTagFilterChip(FilterTagSuggestBox.Text.Trim(), exclude: true);
+        FilterTagSuggestBox.Text = string.Empty;
+        FilterTagSuggestBox.ItemsSource = null;
+    }
+
+    private void OnBrowseTagsFlyoutOpening(object sender, object e)
+    {
+        BrowseTagsListView.ItemsSource = _vm.TagHierarchy;
+    }
+
+    private void OnBrowseTagItemClicked(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is TagNode tag)
+        {
+            _vm.AddTagFilterChip(tag.FullPath, exclude: false);
+            BrowseTagsDropDown.Flyout?.Hide();
+        }
+    }
+
+    private void OnBrowseTagRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if ((e.OriginalSource as FrameworkElement)?.DataContext is not TagNode tag) return;
+        e.Handled = true;
+
+        var flyout = new MenuFlyout();
+        var incItem = new MenuFlyoutItem { Text = $"Include Tag (+{tag.FullPath})" };
+        incItem.Click += (_, _) =>
+        {
+            _vm.AddTagFilterChip(tag.FullPath, exclude: false);
+            BrowseTagsDropDown.Flyout?.Hide();
+        };
+        var excItem = new MenuFlyoutItem { Text = $"Exclude Tag (NOT {tag.FullPath})" };
+        excItem.Click += (_, _) =>
+        {
+            _vm.AddTagFilterChip(tag.FullPath, exclude: true);
+            BrowseTagsDropDown.Flyout?.Hide();
+        };
+        flyout.Items.Add(incItem);
+        flyout.Items.Add(excItem);
+        flyout.ShowAt(BrowseTagsListView, e.GetPosition(BrowseTagsListView));
     }
 
     private void OnRescanClicked(object sender, RoutedEventArgs e) => _ = _vm.RescanAllFoldersAsync();
@@ -1403,16 +1819,29 @@ public sealed partial class MainWindow : Window
     private void OnSortDirectionClicked(object sender, RoutedEventArgs e) => _vm.ToggleSortDirection();
     private void OnToggleInspectorClicked(object sender, RoutedEventArgs e) => _vm.ToggleInspector();
 
-    private void OnTileSizeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    private void SetFilterBarVisible(bool visible)
     {
-        ApplyTileDimensionsToLayouts();
+        FilterBarGrid.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        FilterBarToggle.IsChecked = visible;
     }
 
-    private void OnNavAllMediaClicked(object sender, RoutedEventArgs e) => _vm.SelectNavFilter(ActiveNavFilter.AllMedia);
-    private void OnNavFavoritesClicked(object sender, RoutedEventArgs e) => _vm.SelectNavFilter(ActiveNavFilter.Favorites);
-    private void OnNavFlaggedClicked(object sender, RoutedEventArgs e) => _vm.SelectNavFilter(ActiveNavFilter.Flagged);
-    private void OnNavVideosClicked(object sender, RoutedEventArgs e) => _vm.SelectNavFilter(ActiveNavFilter.Videos);
-    private void OnNavRawClicked(object sender, RoutedEventArgs e) => _vm.SelectNavFilter(ActiveNavFilter.RawPhotos);
+    private void OnToggleFilterBarClicked(object sender, RoutedEventArgs e)
+    {
+        SetFilterBarVisible(FilterBarToggle.IsChecked == true);
+    }
+
+    private void OnTileSizeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (_tileSizeDebounceTimer is null || _vm.Slots.Count == 0) return;
+        _tileSizeDebounceTimer.Stop();
+        _tileSizeDebounceTimer.Start();
+    }
+
+    private void OnNavAllMediaClicked(object sender, RoutedEventArgs e)
+    {
+        FoldersListView.SelectedItem = null;
+        _vm.SelectNavFilter(ActiveNavFilter.AllMedia);
+    }
 
     private void OnFolderItemClicked(object sender, ItemClickEventArgs e)
     {
@@ -1420,28 +1849,6 @@ public sealed partial class MainWindow : Window
         {
             _vm.SelectNavFilter(ActiveNavFilter.Folder, folderId: folder.FolderId, title: folder.Name);
         }
-    }
-
-    private void OnTagItemClicked(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is TagNode tag)
-        {
-            _vm.AddTagFilterChip(tag.FullPath, exclude: false);
-        }
-    }
-
-    private void OnTagListRightTapped(object sender, RightTappedRoutedEventArgs e)
-    {
-        if ((e.OriginalSource as FrameworkElement)?.DataContext is not TagNode tag) return;
-
-        var flyout = new MenuFlyout();
-        var incItem = new MenuFlyoutItem { Text = $"Include Tag (+{tag.FullPath})" };
-        incItem.Click += (_, _) => _vm.AddTagFilterChip(tag.FullPath, exclude: false);
-        var excItem = new MenuFlyoutItem { Text = $"Exclude Tag (NOT {tag.FullPath})" };
-        excItem.Click += (_, _) => _vm.AddTagFilterChip(tag.FullPath, exclude: true);
-        flyout.Items.Add(incItem);
-        flyout.Items.Add(excItem);
-        flyout.ShowAt(TagsListView, e.GetPosition(TagsListView));
     }
 
     private void OnBackToGalleryClicked(object sender, RoutedEventArgs e) => _vm.CloseViewer();
@@ -1582,85 +1989,53 @@ public sealed partial class MainWindow : Window
 
     private int GetGalleryColumnCount()
     {
-        if (GalleryGridLayout is null) return 1;
-        var availW = _vm.IsGroupedMode
-            ? (GroupedGalleryRepeater.ActualWidth > 0 ? GroupedGalleryRepeater.ActualWidth : Math.Max(0, GalleryScrollViewer.ViewportWidth - 28))
-            : (GalleryRepeater.ActualWidth > 0 ? GalleryRepeater.ActualWidth : Math.Max(0, GalleryScrollViewer.ViewportWidth - 28));
-        if (availW <= 0) return 1;
+        var availW = GalleryScrollViewer.ViewportWidth > 0
+            ? Math.Max(0, GalleryScrollViewer.ViewportWidth - 32)
+            : Math.Max(0, GalleryScrollViewer.ActualWidth - 48);
+        if (availW <= 0) return Math.Max(1, _currentColumnCount);
 
-        var minW = Math.Max(1.0, GalleryGridLayout.MinItemWidth);
-        var spacing = GalleryGridLayout.MinColumnSpacing;
-        return Math.Max(1, (int)Math.Floor((availW + spacing) / (minW + spacing)));
+        var (minW, _) = ComputeTileDimensions(TileSizeSlider?.Value ?? 180);
+        const double spacing = 4.0;
+        return Math.Max(1, (int)Math.Floor((availW + spacing) / (Math.Max(1.0, minW) + spacing)));
     }
 
     private void ScrollGalleryIndexIntoView(int index)
     {
         if (GalleryScrollViewer.Visibility != Visibility.Visible || index < 0 || index >= _vm.Slots.Count) return;
 
-        if (_vm.IsGroupedMode && _vm.Groups.Count > 0)
+        var targetId = _vm.Slots[index].MediaId;
+        foreach (var tile in _realizedTiles.Keys)
         {
-            var targetId = _vm.Slots[index].MediaId;
-            foreach (var tile in _realizedTiles)
+            if (tile.MediaId == targetId)
             {
-                if (tile.MediaId == targetId)
+                tile.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+                return;
+            }
+        }
+
+        // Exact pixel-accurate scroll using GalleryVisualRow.TopY (works identically in Grouped & Flat modes!)
+        foreach (var row in _galleryRows)
+        {
+            if (row.Kind != GalleryRowKind.MediaStrip || row.SourceSlots is null) continue;
+            for (var i = 0; i < row.SlotCount; i++)
+            {
+                if (row.SourceSlots[row.StartSlotIndex + i].MediaId == targetId)
                 {
-                    tile.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+                    var itemTop = row.TopY;
+                    var itemBottom = row.TopY + row.RowHeight;
+                    var vTop = GalleryScrollViewer.VerticalOffset;
+                    var vBottom = vTop + GalleryScrollViewer.ViewportHeight;
+                    if (itemTop < vTop)
+                    {
+                        GalleryScrollViewer.ChangeView(null, itemTop, null, disableAnimation: true);
+                    }
+                    else if (itemBottom > vBottom)
+                    {
+                        GalleryScrollViewer.ChangeView(null, Math.Max(0, itemBottom - GalleryScrollViewer.ViewportHeight + 20), null, disableAnimation: true);
+                    }
                     return;
                 }
             }
-
-            // Estimate vertical position across preceding groups when target group is scrolled offscreen
-            var gCols = GetGalleryColumnCount();
-            var rowStride = GalleryGridLayout.MinItemHeight + GalleryGridLayout.MinRowSpacing;
-            double estY = 0;
-            foreach (var g in _vm.Groups)
-            {
-                estY += 46; // group header height + spacing
-                if (g.IsExpanded)
-                {
-                    for (var i = 0; i < g.Slots.Length; i++)
-                    {
-                        if (g.Slots[i].MediaId == targetId)
-                        {
-                            var row = i / gCols;
-                            var itemTop = estY + row * rowStride;
-                            var itemBottom = itemTop + GalleryGridLayout.MinItemHeight;
-                            var vTop = GalleryScrollViewer.VerticalOffset;
-                            var vBottom = vTop + GalleryScrollViewer.ViewportHeight;
-                            if (itemTop < vTop) GalleryScrollViewer.ChangeView(null, itemTop, null, disableAnimation: true);
-                            else if (itemBottom > vBottom) GalleryScrollViewer.ChangeView(null, Math.Max(0, itemBottom - GalleryScrollViewer.ViewportHeight + 20), null, disableAnimation: true);
-                            return;
-                        }
-                    }
-                    var totalRows = (g.Slots.Length + gCols - 1) / gCols;
-                    estY += totalRows * rowStride;
-                }
-                estY += 16; // StackLayout spacing between groups
-            }
-            return;
-        }
-
-        if (GalleryRepeater.TryGetElement(index) is FrameworkElement element)
-        {
-            element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
-            return;
-        }
-
-        var cols = GetGalleryColumnCount();
-        var flatRow = index / cols;
-        var flatRowStride = GalleryGridLayout.MinItemHeight + GalleryGridLayout.MinRowSpacing;
-        var flatTop = flatRow * flatRowStride;
-        var flatBottom = flatTop + GalleryGridLayout.MinItemHeight;
-        var viewTop = GalleryScrollViewer.VerticalOffset;
-        var viewBottom = viewTop + GalleryScrollViewer.ViewportHeight;
-
-        if (flatTop < viewTop)
-        {
-            GalleryScrollViewer.ChangeView(null, flatTop, null, disableAnimation: true);
-        }
-        else if (flatBottom > viewBottom)
-        {
-            GalleryScrollViewer.ChangeView(null, Math.Max(0, flatBottom - GalleryScrollViewer.ViewportHeight + 16), null, disableAnimation: true);
         }
     }
 

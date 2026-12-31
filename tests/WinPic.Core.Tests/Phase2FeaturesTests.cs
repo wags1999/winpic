@@ -418,13 +418,15 @@ public sealed class Phase2FeaturesTests : IDisposable
         {
             GalleryGroupBy = MediaGroupBy.MonthTaken,
             GalleryGroupDirection = SortDirection.Ascending,
-            GalleryViewMode = GalleryViewMode.Details
+            GalleryViewMode = GalleryViewMode.Details,
+            IsInspectorVisible = false
         });
         var reloaded = new JsonSettingsService(settingsPath);
         await reloaded.LoadAsync();
         Assert.Equal(MediaGroupBy.MonthTaken, reloaded.Current.GalleryGroupBy);
         Assert.Equal(SortDirection.Ascending, reloaded.Current.GalleryGroupDirection);
         Assert.Equal(GalleryViewMode.Details, reloaded.Current.GalleryViewMode);
+        Assert.False(reloaded.Current.IsInspectorVisible);
     }
 
     [Fact]
@@ -498,6 +500,44 @@ public sealed class Phase2FeaturesTests : IDisposable
         Assert.Null(pngErr);
         Assert.Equal("Sunset (2).png", Path.GetFileName(backToPng)); // Sunset.png already exists!
         Assert.NotNull(SKBitmap.Decode(backToPng!));
+    }
+
+    [Fact]
+    public void GalleryRowBuilder_BuildsExactRows_HandlesCollapsedGroups_AndBinarySearchesScrollOffsets()
+    {
+        var g1Slots = Enumerable.Range(1, 7).Select(i => new MediaIndexSlot(i, 1, DateTimeOffset.UtcNow.Ticks, 0, 1333, MediaType.Photo, 0, MediaFlag.None, false, false)).ToArray();
+        var g2Slots = Enumerable.Range(8, 12).Select(i => new MediaIndexSlot(i, 1, DateTimeOffset.UtcNow.Ticks, 0, 1333, MediaType.Photo, 0, MediaFlag.None, false, false)).ToArray();
+        var g3Slots = Enumerable.Range(20, 3).Select(i => new MediaIndexSlot(i, 1, DateTimeOffset.UtcNow.Ticks, 0, 1333, MediaType.Photo, 0, MediaFlag.None, false, false)).ToArray();
+
+        var groups = new List<MediaGroupBucket>
+        {
+            new() { Key = "2026-05", Title = "May 2026", Slots = g1Slots, IsExpanded = true },
+            new() { Key = "2026-04", Title = "April 2026", Slots = g2Slots, IsExpanded = false }, // collapsed!
+            new() { Key = "2026-03", Title = "March 2026", Slots = g3Slots, IsExpanded = true }
+        };
+
+        // 4 columns: g1 -> 1 header + 2 strips (4+3), g2 collapsed -> 1 header + 0 strips, g3 -> 1 header + 1 strip (3) = 6 rows
+        var rows = GalleryRowBuilder.BuildRows(isGrouped: true, groups, ReadOnlySpan<MediaIndexSlot>.Empty, columnCount: 4, tileHeight: 180);
+        Assert.Equal(6, rows.Count);
+        Assert.Equal(GalleryRowKind.GroupHeader, rows[0].Kind);
+        Assert.Equal("May 2026", rows[0].Group!.Title);
+        Assert.Equal(4, rows[1].SlotCount);
+        Assert.Equal(3, rows[2].SlotCount);
+        Assert.Equal(GalleryRowKind.GroupHeader, rows[3].Kind);
+        Assert.Equal("April 2026", rows[3].Group!.Title);
+        Assert.Equal(GalleryRowKind.GroupHeader, rows[4].Kind);
+        Assert.Equal("March 2026", rows[4].Group!.Title);
+        Assert.Equal(3, rows[5].SlotCount);
+
+        // Verify strictly monotonic TopY and exact O(log N) FindRowIndexAtOffset
+        for (var i = 1; i < rows.Count; i++)
+        {
+            Assert.True(rows[i].TopY > rows[i - 1].TopY);
+        }
+
+        Assert.Equal(0, GalleryRowBuilder.FindRowIndexAtOffset(rows, 0));
+        Assert.Equal(5, GalleryRowBuilder.FindRowIndexAtOffset(rows, rows[5].TopY + 10));
+        Assert.Equal("March 2026", rows[GalleryRowBuilder.FindRowIndexAtOffset(rows, rows[4].TopY)].Group!.Title);
     }
 
     private static void CreateTinyJpeg(string path)

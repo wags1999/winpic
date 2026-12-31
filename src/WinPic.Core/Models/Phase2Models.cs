@@ -63,10 +63,12 @@ public sealed class AppSettings
     public string OllamaEndpoint { get; set; } = "http://localhost:11434";
     public string OllamaModel { get; set; } = "gemma3:4b";
 
-    // Gallery View Grouping & View Mode Preferences (Windows Photo Gallery style)
+    // Gallery View Grouping, View Mode & Layout Preferences (Windows Photo Gallery style)
     public MediaGroupBy GalleryGroupBy { get; set; } = MediaGroupBy.Auto;
     public SortDirection GalleryGroupDirection { get; set; } = SortDirection.Descending;
     public GalleryViewMode GalleryViewMode { get; set; } = GalleryViewMode.Thumbnails;
+    public bool IsInspectorVisible { get; set; } = true;
+    public double LeftSidebarWidth { get; set; } = 235;
 }
 
 public sealed class MediaGroupBucket

@@ -28,6 +28,7 @@ public sealed class ViewportThumbnailScheduler : IDisposable
     private readonly SemaphoreSlim _signal = new(0);
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Thread[] _workerThreads;
+    private int _queuedApprox;
     private bool _disposed;
 
     public ViewportThumbnailScheduler(
@@ -85,14 +86,47 @@ public sealed class ViewportThumbnailScheduler : IDisposable
             return l2Bytes;
         }
 
-        // Tier 3: LIFO Viewport-Prioritized Decode Pool
+        // Tier 3: LIFO Viewport-Prioritized Decode Pool (bounded so giant scroll drags never accumulate dead work)
         var tcs = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+
+        if (Interlocked.Increment(ref _queuedApprox) > 220)
+        {
+            PruneStaleWorkItems();
+        }
 
         _lifoStack.Push(new DecodeWorkItem(mediaId, filePath, mediaType, maxEdgePx, tcs, ct));
         _signal.Release();
 
         return await tcs.Task.ConfigureAwait(false);
+    }
+
+    private void PruneStaleWorkItems()
+    {
+        // Drain cancelled or oldest excess items so LIFO stack stays compact under extreme thumb-drag scrolling
+        var kept = new List<DecodeWorkItem>(96);
+        while (_lifoStack.TryPop(out var item))
+        {
+            if (item.Ct.IsCancellationRequested)
+            {
+                item.Tcs.TrySetCanceled(item.Ct);
+                continue;
+            }
+            if (kept.Count < 96)
+            {
+                kept.Add(item);
+            }
+            else
+            {
+                item.Tcs.TrySetResult(null);
+            }
+        }
+
+        for (var i = kept.Count - 1; i >= 0; i--)
+        {
+            _lifoStack.Push(kept[i]);
+        }
+        Volatile.Write(ref _queuedApprox, kept.Count);
     }
 
     public async Task<byte[]?> GetVideoHoverSpriteWebpAsync(
@@ -144,8 +178,10 @@ public sealed class ViewportThumbnailScheduler : IDisposable
 
             if (!_lifoStack.TryPop(out var item))
             {
+                Volatile.Write(ref _queuedApprox, 0);
                 continue;
             }
+            Interlocked.Decrement(ref _queuedApprox);
 
             if (item.Ct.IsCancellationRequested)
             {
