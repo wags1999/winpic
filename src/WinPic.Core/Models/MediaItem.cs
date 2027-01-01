@@ -1,3 +1,5 @@
+using System.ComponentModel;
+
 namespace WinPic.Core.Models;
 
 public sealed class MediaItem
@@ -84,14 +86,108 @@ public sealed class MediaItem
         HasEdits);
 }
 
-public sealed class FolderNode
+public sealed class FolderNode : INotifyPropertyChanged
 {
+    private string _path = string.Empty;
+    private string _name = string.Empty;
+    private int _depth;
+    private bool _hasChildren;
+    private bool _isExpanded = true;
+    private int _itemCount;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public int FolderId { get; set; }
-    public string Path { get; set; } = string.Empty;
-    public string Name { get; set; } = string.Empty;
+
+    public string Path
+    {
+        get => _path;
+        set
+        {
+            if (_path != value)
+            {
+                _path = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Path)));
+            }
+        }
+    }
+
+    public string Name
+    {
+        get => _name;
+        set
+        {
+            if (_name != value)
+            {
+                _name = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Name)));
+            }
+        }
+    }
+
     public int? ParentFolderId { get; set; }
     public bool IsWatchedRoot { get; set; }
-    public int ItemCount { get; set; }
+
+    public int Depth
+    {
+        get => _depth;
+        set
+        {
+            if (_depth != value)
+            {
+                _depth = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Depth)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IndentPixels)));
+            }
+        }
+    }
+
+    public bool HasChildren
+    {
+        get => _hasChildren;
+        set
+        {
+            if (_hasChildren != value)
+            {
+                _hasChildren = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(HasChildren)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ExpandGlyph)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ChevronOpacity)));
+            }
+        }
+    }
+
+    public bool IsExpanded
+    {
+        get => _isExpanded;
+        set
+        {
+            if (_isExpanded != value)
+            {
+                _isExpanded = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsExpanded)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ExpandGlyph)));
+            }
+        }
+    }
+
+    public double IndentPixels => _depth * 16.0;
+    public string ExpandGlyph => !_hasChildren ? string.Empty : (_isExpanded ? "\uE70D" : "\uE76C");
+    public double ChevronOpacity => _hasChildren ? 0.78 : 0.0;
+
+    public int ItemCount
+    {
+        get => _itemCount;
+        set
+        {
+            if (_itemCount != value)
+            {
+                _itemCount = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ItemCount)));
+            }
+        }
+    }
+
     public long LastScannedUtcTicks { get; set; }
 }
 

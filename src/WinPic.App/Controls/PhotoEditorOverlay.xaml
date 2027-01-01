@@ -1,0 +1,529 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="WinPic.App.Controls.PhotoEditorOverlay"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="#FF111113"
+    RequestedTheme="Dark"
+    KeyDown="OnEditorKeyDown"
+    IsTabStop="True">
+
+    <Grid Background="#FF111113">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Studio Top Toolbar -->
+        <Grid
+            Grid.Row="0"
+            Padding="14,10"
+            Background="#FF1B1B1E"
+            BorderBrush="#FF2E2E34"
+            BorderThickness="0,0,0,1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left: Title & Info -->
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <FontIcon Glyph="&#xE70F;" FontSize="15" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                <TextBlock
+                    x:Name="EditorTitleText"
+                    FontWeight="SemiBold"
+                    FontSize="14"
+                    VerticalAlignment="Center"
+                    TextTrimming="CharacterEllipsis"
+                    MaxWidth="260" />
+                <TextBlock
+                    x:Name="EditorDimsText"
+                    FontSize="12"
+                    Opacity="0.65"
+                    VerticalAlignment="Center" />
+                <Border
+                    x:Name="BackupBadge"
+                    Visibility="Collapsed"
+                    Padding="7,2"
+                    CornerRadius="4"
+                    Background="#3322C55E"
+                    VerticalAlignment="Center"
+                    ToolTipService.ToolTip="An untouched original backup is safely stored in .winpic_originals">
+                    <TextBlock Text="Backup Protected" FontSize="11" Foreground="#FF86EFAC" />
+                </Border>
+            </StackPanel>
+
+            <!-- Center: Undo / Redo / Before-After / Copy-Paste / Revert -->
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="12,0">
+                <Button x:Name="UndoBtn" Click="OnUndoClicked" IsEnabled="False" ToolTipService.ToolTip="Undo (Ctrl+Z)">
+                    <FontIcon Glyph="&#xE7A7;" FontSize="13" />
+                </Button>
+                <Button x:Name="RedoBtn" Click="OnRedoClicked" IsEnabled="False" ToolTipService.ToolTip="Redo (Ctrl+Y)">
+                    <FontIcon Glyph="&#xE7A6;" FontSize="13" />
+                </Button>
+                <AppBarSeparator />
+                <ToggleButton x:Name="CropToggleBtn" Click="OnCropModeToggled" ToolTipService.ToolTip="Crop Photo (C)">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE7A8;" FontSize="13" />
+                        <TextBlock Text="Crop" FontSize="12" />
+                    </StackPanel>
+                </ToggleButton>
+                <Button Click="OnRotateLeftClicked" ToolTipService.ToolTip="Rotate 90° Left">
+                    <FontIcon Glyph="&#xE7AD;" FontSize="13" RenderTransformOrigin="0.5,0.5">
+                        <FontIcon.RenderTransform>
+                            <ScaleTransform ScaleX="-1" />
+                        </FontIcon.RenderTransform>
+                    </FontIcon>
+                </Button>
+                <Button Click="OnRotateRightClicked" ToolTipService.ToolTip="Rotate 90° Right">
+                    <FontIcon Glyph="&#xE7AD;" FontSize="13" />
+                </Button>
+                <ToggleButton x:Name="BeforeAfterToggle" Click="OnBeforeAfterToggled" ToolTipService.ToolTip="Split Before / After Comparison (\)">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE740;" FontSize="13" />
+                        <TextBlock Text="Before / After" FontSize="12" />
+                    </StackPanel>
+                </ToggleButton>
+                <Button x:Name="CopyEditsBtn" Click="OnCopyEditsClicked" ToolTipService.ToolTip="Copy Edit Settings">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                        <FontIcon Glyph="&#xE8C8;" FontSize="12" />
+                        <TextBlock Text="Copy" FontSize="12" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="PasteEditsBtn" Click="OnPasteEditsClicked" IsEnabled="False" ToolTipService.ToolTip="Paste Copied Edit Settings">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                        <FontIcon Glyph="&#xE77F;" FontSize="12" />
+                        <TextBlock Text="Paste" FontSize="12" />
+                    </StackPanel>
+                </Button>
+                <Button x:Name="RevertBtn" Click="OnRevertClicked" ToolTipService.ToolTip="Revert to Original">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                        <FontIcon Glyph="&#xE777;" FontSize="12" />
+                        <TextBlock Text="Revert" FontSize="12" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+
+            <!-- Right: Export / Save Over Original / Save Recipe / Cancel -->
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Button x:Name="ExportCopyBtn" Click="OnExportCopyClicked" ToolTipService.ToolTip="Export a resized or converted copy">
+                    <TextBlock Text="Export Copy..." FontSize="12" />
+                </Button>
+                <Button x:Name="SaveOverOriginalBtn" Click="OnSaveOverOriginalClicked" ToolTipService.ToolTip="Bake edits into the file (backs up untouched original in .winpic_originals)">
+                    <TextBlock Text="Save File" FontSize="12" />
+                </Button>
+                <Button x:Name="SaveRecipeBtn" Click="OnSaveRecipeClicked" Style="{ThemeResource AccentButtonStyle}" ToolTipService.ToolTip="Save non-destructive edits &amp; close (Ctrl+S)">
+                    <TextBlock Text="Save &amp; Done" FontSize="12" />
+                </Button>
+                <Button x:Name="CancelBtn" Click="OnCancelClicked" ToolTipService.ToolTip="Discard changes (Esc)">
+                    <FontIcon Glyph="&#xE711;" FontSize="12" />
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- Main Studio Area -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="336" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Center Interactive Preview Stage -->
+            <Grid
+                x:Name="PreviewStageGrid"
+                Grid.Column="0"
+                Background="#FF0E0E10"
+                Padding="20"
+                SizeChanged="OnPreviewStageSizeChanged"
+                PointerPressed="OnPreviewPointerPressed"
+                PointerMoved="OnPreviewPointerMoved"
+                PointerReleased="OnPreviewPointerReleased"
+                PointerExited="OnPreviewPointerExited">
+
+                <!-- Edited Image -->
+                <Image
+                    x:Name="EditedImage"
+                    Stretch="Uniform"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    SizeChanged="OnEditedImageSizeChanged" />
+
+                <!-- Before Image (clipped horizontally in Before/After mode) -->
+                <Image
+                    x:Name="BeforeImage"
+                    Stretch="Uniform"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False" />
+
+                <!-- Before/After Split Divider -->
+                <Grid x:Name="SplitOverlayGrid" Visibility="Collapsed" IsHitTestVisible="False">
+                    <Border
+                        x:Name="SplitLine"
+                        Width="2"
+                        Background="#FFFFFFFF"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Stretch">
+                        <Border.RenderTransform>
+                            <TranslateTransform x:Name="SplitLineTransform" />
+                        </Border.RenderTransform>
+                    </Border>
+                    <Border
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Top"
+                        Margin="10"
+                        Padding="8,3"
+                        CornerRadius="4"
+                        Background="#BB000000">
+                        <TextBlock Text="BEFORE" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                    </Border>
+                    <Border
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Top"
+                        Margin="10"
+                        Padding="8,3"
+                        CornerRadius="4"
+                        Background="#BB000000">
+                        <TextBlock Text="AFTER" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                    </Border>
+                </Grid>
+
+                <!-- Interactive On-Photo Crop Overlay (Dark Mask + Rule-of-Thirds Grid + 8 Resize Handles) -->
+                <Canvas
+                    x:Name="CropOverlayCanvas"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False">
+                    <Rectangle x:Name="CropMaskTop" Fill="#AA000000" />
+                    <Rectangle x:Name="CropMaskBottom" Fill="#AA000000" />
+                    <Rectangle x:Name="CropMaskLeft" Fill="#AA000000" />
+                    <Rectangle x:Name="CropMaskRight" Fill="#AA000000" />
+
+                    <Line x:Name="CropGridV1" Stroke="#77FFFFFF" StrokeThickness="1" />
+                    <Line x:Name="CropGridV2" Stroke="#77FFFFFF" StrokeThickness="1" />
+                    <Line x:Name="CropGridH1" Stroke="#77FFFFFF" StrokeThickness="1" />
+                    <Line x:Name="CropGridH2" Stroke="#77FFFFFF" StrokeThickness="1" />
+
+                    <Border
+                        x:Name="CropFrameBorder"
+                        BorderBrush="#FFFFFFFF"
+                        BorderThickness="2" />
+
+                    <Border x:Name="HandleNW" Width="12" Height="12" Background="#FFFFFFFF" BorderBrush="#FF111113" BorderThickness="1.5" CornerRadius="2" />
+                    <Border x:Name="HandleNE" Width="12" Height="12" Background="#FFFFFFFF" BorderBrush="#FF111113" BorderThickness="1.5" CornerRadius="2" />
+                    <Border x:Name="HandleSW" Width="12" Height="12" Background="#FFFFFFFF" BorderBrush="#FF111113" BorderThickness="1.5" CornerRadius="2" />
+                    <Border x:Name="HandleSE" Width="12" Height="12" Background="#FFFFFFFF" BorderBrush="#FF111113" BorderThickness="1.5" CornerRadius="2" />
+
+                    <Border x:Name="HandleN" Width="18" Height="6" Background="#FFFFFFFF" BorderBrush="#FF111113" BorderThickness="1" CornerRadius="2" />
+                    <Border x:Name="HandleS" Width="18" Height="6" Background="#FFFFFFFF" BorderBrush="#FF111113" BorderThickness="1" CornerRadius="2" />
+                    <Border x:Name="HandleW" Width="6" Height="18" Background="#FFFFFFFF" BorderBrush="#FF111113" BorderThickness="1" CornerRadius="2" />
+                    <Border x:Name="HandleE" Width="6" Height="18" Background="#FFFFFFFF" BorderBrush="#FF111113" BorderThickness="1" CornerRadius="2" />
+                </Canvas>
+
+                <!-- Floating On-Photo Crop Action Pill -->
+                <Border
+                    x:Name="CropActionBar"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,0,8"
+                    Padding="12,7"
+                    CornerRadius="10"
+                    Background="#E618181B"
+                    BorderBrush="#44FFFFFF"
+                    BorderThickness="1"
+                    PointerEntered="OnCropActionBarPointerEntered"
+                    PointerMoved="OnCropActionBarPointerMoved"
+                    PointerPressed="OnCropActionBarPointerPressed">
+                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <ComboBox
+                            x:Name="CropAspectCombo"
+                            Width="165"
+                            SelectedIndex="0"
+                            FontSize="12"
+                            SelectionChanged="OnCropAspectSelectionChanged"
+                            DropDownOpened="OnCropAspectDropDownOpened"
+                            ToolTipService.ToolTip="Print Size / Aspect Ratio">
+                            <ComboBoxItem Content="Freeform" Tag="Free" />
+                            <ComboBoxItem Content="Original Photo" Tag="Original" />
+                            <ComboBoxItem Content="4 × 6 in (2:3)" Tag="Print4x6" />
+                            <ComboBoxItem Content="5 × 7 in" Tag="Print5x7" />
+                            <ComboBoxItem Content="8 × 10 in (4:5)" Tag="Print8x10" />
+                            <ComboBoxItem Content="Square (1 × 1)" Tag="Square1x1" />
+                            <ComboBoxItem Content="8.5 × 11 in (Letter)" Tag="Letter85x11" />
+                            <ComboBoxItem Content="11 × 14 in" Tag="Print11x14" />
+                            <ComboBoxItem Content="16 × 9 (Widescreen)" Tag="Widescreen16x9" />
+                        </ComboBox>
+                        <Button
+                            x:Name="RotateCropBtn"
+                            Click="OnRotateCropOrientationClicked"
+                            Padding="8,4"
+                            FontSize="12"
+                            ToolTipService.ToolTip="Rotate crop between Portrait and Landscape (R)">
+                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                <FontIcon Glyph="&#xE7AD;" FontSize="12" />
+                                <TextBlock x:Name="RotateCropBtnText" Text="Rotate (R)" />
+                            </StackPanel>
+                        </Button>
+                        <AppBarSeparator />
+                        <TextBlock x:Name="CropLiveDimsText" FontSize="12" Foreground="#FFE5E7EB" VerticalAlignment="Center" />
+                        <AppBarSeparator />
+                        <Button Content="Reset" Click="OnResetCropClicked" Padding="8,4" FontSize="12" />
+                        <Button Content="Apply Crop" Click="OnApplyCropClicked" Style="{ThemeResource AccentButtonStyle}" Padding="10,4" FontSize="12" ToolTipService.ToolTip="Apply crop (Enter)" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Active Retouch Tool Banner -->
+                <Border
+                    x:Name="RetouchBanner"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top"
+                    Padding="12,6"
+                    CornerRadius="16"
+                    Background="#DD1E293B"
+                    BorderBrush="#5560A5FA"
+                    BorderThickness="1">
+                    <TextBlock x:Name="RetouchBannerText" FontSize="12" Foreground="#FFE0F2FE" />
+                </Border>
+
+                <!-- Busy / Loading Overlay -->
+                <Border
+                    x:Name="BusyOverlay"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Padding="20,14"
+                    CornerRadius="10"
+                    Background="#DD18181B"
+                    BorderBrush="#33FFFFFF"
+                    BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                        <ProgressRing IsActive="True" Width="22" Height="22" />
+                        <TextBlock x:Name="BusyText" Text="Loading photo..." FontSize="13" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Right Adjustments Sidebar -->
+            <Border
+                Grid.Column="1"
+                Background="#FF1C1C20"
+                BorderBrush="#FF2E2E34"
+                BorderThickness="1,0,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14,12">
+                    <StackPanel Spacing="12">
+
+                        <!-- Live RGB + Luminance Histogram -->
+                        <Border
+                            Background="#FF121215"
+                            BorderBrush="#FF2C2C33"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="8">
+                            <StackPanel Spacing="4">
+                                <Grid>
+                                    <TextBlock Text="HISTOGRAM" FontSize="10" FontWeight="SemiBold" Opacity="0.6" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                                        <TextBlock x:Name="ShadowClipText" FontSize="10" Opacity="0.7" />
+                                        <TextBlock x:Name="HighlightClipText" FontSize="10" Opacity="0.7" />
+                                    </StackPanel>
+                                </Grid>
+                                <Canvas x:Name="HistogramCanvas" Width="288" Height="74">
+                                    <Canvas.Clip>
+                                        <RectangleGeometry Rect="0,0,288,74" />
+                                    </Canvas.Clip>
+                                    <Polygon x:Name="HistLumaPoly" Fill="#44E5E7EB" Stroke="#66FFFFFF" StrokeThickness="0.6" />
+                                    <Polygon x:Name="HistRedPoly" Fill="#55EF4444" />
+                                    <Polygon x:Name="HistGreenPoly" Fill="#5522C55E" />
+                                    <Polygon x:Name="HistBluePoly" Fill="#553B82F6" />
+                                </Canvas>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Quick Auto Adjust & Presets -->
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Button
+                                x:Name="AutoAdjustBtn"
+                                Grid.Column="0"
+                                HorizontalAlignment="Stretch"
+                                Style="{ThemeResource AccentButtonStyle}"
+                                Click="OnAutoAdjustClicked">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE734;" FontSize="13" />
+                                    <TextBlock Text="Auto Adjust" FontSize="12" />
+                                </StackPanel>
+                            </Button>
+                            <Button
+                                x:Name="ResetAllBtn"
+                                Grid.Column="1"
+                                Content="Reset All"
+                                FontSize="12"
+                                Click="OnResetAllClicked" />
+                        </Grid>
+
+                        <StackPanel Spacing="4">
+                            <TextBlock Text="Preset / B&amp;W Filter" FontSize="11" Opacity="0.7" />
+                            <ComboBox x:Name="PresetCombo" HorizontalAlignment="Stretch" SelectionChanged="OnPresetSelectionChanged">
+                                <ComboBoxItem Content="None (Original Color)" Tag="0" />
+                                <ComboBoxItem Content="B&amp;W Classic" Tag="1" />
+                                <ComboBoxItem Content="B&amp;W High Contrast" Tag="2" />
+                                <ComboBoxItem Content="B&amp;W Red Filter (Dramatic Sky)" Tag="3" />
+                                <ComboBoxItem Content="B&amp;W Orange Filter" Tag="4" />
+                                <ComboBoxItem Content="B&amp;W Yellow Filter" Tag="5" />
+                                <ComboBoxItem Content="Sepia Warmth" Tag="6" />
+                                <ComboBoxItem Content="Vivid Pop" Tag="7" />
+                                <ComboBoxItem Content="Warm Film" Tag="8" />
+                                <ComboBoxItem Content="Cool Cinema" Tag="9" />
+                                <ComboBoxItem Content="Fade Vintage" Tag="10" />
+                            </ComboBox>
+                        </StackPanel>
+
+                        <!-- Light & Tone -->
+                        <Expander Header="Light &amp; Tone" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <StackPanel Spacing="6" Padding="0,4">
+                                <Grid>
+                                    <TextBlock Text="Exposure" FontSize="12" />
+                                    <TextBlock x:Name="ExposureValText" Text="0.00" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="ExposureSlider" Minimum="-2" Maximum="2" StepFrequency="0.05" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Contrast" FontSize="12" />
+                                    <TextBlock x:Name="ContrastValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="ContrastSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Highlights" FontSize="12" />
+                                    <TextBlock x:Name="HighlightsValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="HighlightsSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Shadows" FontSize="12" />
+                                    <TextBlock x:Name="ShadowsValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="ShadowsSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Whites" FontSize="12" />
+                                    <TextBlock x:Name="WhitesValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="WhitesSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Blacks" FontSize="12" />
+                                    <TextBlock x:Name="BlacksValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="BlacksSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+                            </StackPanel>
+                        </Expander>
+
+                        <!-- Color -->
+                        <Expander Header="Color &amp; White Balance" IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <StackPanel Spacing="6" Padding="0,4">
+                                <Grid>
+                                    <TextBlock Text="Temperature" FontSize="12" />
+                                    <TextBlock x:Name="TempValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="TempSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Tint" FontSize="12" />
+                                    <TextBlock x:Name="TintValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="TintSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Vibrance" FontSize="12" />
+                                    <TextBlock x:Name="VibranceValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="VibranceSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Saturation" FontSize="12" />
+                                    <TextBlock x:Name="SaturationValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="SaturationSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+                            </StackPanel>
+                        </Expander>
+
+                        <!-- Flip & Straighten -->
+                        <Expander Header="Flip &amp; Straighten" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <StackPanel Spacing="8" Padding="0,4">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Button Content="Flip H" FontSize="12" Click="OnFlipHClicked" />
+                                    <Button Content="Flip V" FontSize="12" Click="OnFlipVClicked" />
+                                </StackPanel>
+
+                                <Grid>
+                                    <TextBlock Text="Straighten" FontSize="12" />
+                                    <TextBlock x:Name="StraightenValText" Text="0.0°" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="StraightenSlider" Minimum="-45" Maximum="45" StepFrequency="0.5" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+                            </StackPanel>
+                        </Expander>
+
+                        <!-- Detail & Vignette -->
+                        <Expander Header="Detail &amp; Vignette" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <StackPanel Spacing="6" Padding="0,4">
+                                <Grid>
+                                    <TextBlock Text="Clarity" FontSize="12" />
+                                    <TextBlock x:Name="ClarityValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="ClaritySlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Sharpen" FontSize="12" />
+                                    <TextBlock x:Name="SharpenValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="SharpenSlider" Minimum="0" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Denoise" FontSize="12" />
+                                    <TextBlock x:Name="DenoiseValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="DenoiseSlider" Minimum="0" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+
+                                <Grid>
+                                    <TextBlock Text="Vignette" FontSize="12" />
+                                    <TextBlock x:Name="VignetteValText" Text="0" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="VignetteSlider" Minimum="-100" Maximum="100" StepFrequency="1" Value="0" ValueChanged="OnAdjustmentSliderChanged" />
+                            </StackPanel>
+                        </Expander>
+
+                        <!-- Interactive Retouch -->
+                        <Expander Header="Retouch (Red-Eye &amp; Spot Heal)" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <StackPanel Spacing="8" Padding="0,4">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <ToggleButton x:Name="RedEyeToggle" Content="Red-Eye" FontSize="12" Click="OnRedEyeToggled" />
+                                    <ToggleButton x:Name="SpotHealToggle" Content="Spot Heal" FontSize="12" Click="OnSpotHealToggled" />
+                                </StackPanel>
+
+                                <Grid>
+                                    <TextBlock Text="Brush Size" FontSize="12" />
+                                    <TextBlock x:Name="BrushSizeValText" Text="3%" FontSize="11" Opacity="0.7" HorizontalAlignment="Right" />
+                                </Grid>
+                                <Slider x:Name="BrushSizeSlider" Minimum="1" Maximum="10" StepFrequency="0.5" Value="3" ValueChanged="OnBrushSizeChanged" />
+
+                                <TextBlock x:Name="RetouchCountText" Text="0 retouch marks applied" FontSize="11" Opacity="0.7" />
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Button Content="Remove Last" FontSize="11" Click="OnRemoveLastRetouchClicked" />
+                                    <Button Content="Clear All" FontSize="11" Click="OnClearRetouchClicked" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Expander>
+
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

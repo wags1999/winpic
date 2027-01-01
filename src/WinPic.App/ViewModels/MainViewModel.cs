@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -41,6 +42,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly ISettingsService _settings;
     private readonly IMediaFileOperationsService _fileOps;
     private readonly IMetadataReader _metadataReader;
+    private readonly IImageDecoder _imageDecoder;
+    private readonly IPhotoEditService _photoEditService;
 
     private Action<Action>? _uiDispatcher;
     private Action<Action>? _lowPriorityUiDispatcher;
@@ -65,13 +68,37 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public BatchRenameService RenameService { get; }
     public MediaImportService ImportService { get; }
     public ISettingsService SettingsService => _settings;
+    public IImageDecoder ImageDecoder => _imageDecoder;
+    public IPhotoEditService PhotoEditService => _photoEditService;
+    public IVideoProcessor VideoProcessor => _videoProcessor;
+
+    private PhotoEditRecipe? _copiedEditRecipe;
+    public PhotoEditRecipe? CopiedEditRecipe
+    {
+        get => _copiedEditRecipe;
+        set
+        {
+            if (SetProperty(ref _copiedEditRecipe, value))
+            {
+                OnPropertyChanged(nameof(HasCopiedEditRecipe));
+            }
+        }
+    }
+
+    public bool HasCopiedEditRecipe => _copiedEditRecipe is not null && !_copiedEditRecipe.IsIdentity;
 
     public VirtualMediaSlotCollection Slots { get; } = new();
     public IReadOnlyList<MediaGroupBucket> Groups { get; private set; } = [];
     public IReadOnlyList<FolderNode> WatchedFolders { get; private set; } = [];
+    public ObservableCollection<FolderNode> VisibleFolders { get; } = new();
     public IReadOnlyList<TagNode> TagHierarchy { get; private set; } = [];
 
     private readonly HashSet<string> _collapsedGroupKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<int> _collapsedFolderIds = new();
+
+    public FolderNode? ClipboardFolder { get; private set; }
+    public bool ClipboardIsCut { get; private set; }
+    public bool HasClipboardFolder => ClipboardFolder is not null;
 
     // Multi-facet active tag filters (AND / OR / NOT)
     public List<string> IncludedTagFilters { get; } = [];
@@ -85,6 +112,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public event EventHandler? GroupOptionsChanged;
     public event EventHandler? ViewModeChanged;
     public event EventHandler<MediaItem>? MediaDetailsUpdated;
+    public event EventHandler<int>? MediaThumbnailInvalidated;
 
     private bool _isViewerMode;
     public bool IsViewerMode { get => _isViewerMode; set => SetProperty(ref _isViewerMode, value); }
@@ -367,6 +395,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ISettingsService settings,
         IMediaFileOperationsService fileOps,
         IMetadataReader metadataReader,
+        IImageDecoder imageDecoder,
+        IPhotoEditService photoEditService,
         ViewportThumbnailScheduler thumbnailScheduler,
         ViewerPreloadCache viewerPreload,
         BatchRenameService renameService,
@@ -381,6 +411,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _settings = settings;
         _fileOps = fileOps;
         _metadataReader = metadataReader;
+        _imageDecoder = imageDecoder;
+        _photoEditService = photoEditService;
         ThumbnailScheduler = thumbnailScheduler;
         ViewerPreload = viewerPreload;
         RenameService = renameService;
@@ -523,14 +555,332 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public async Task RemoveWatchedFolderAsync(int folderId, string folderPath)
     {
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(2).Ticks);
         _watcher.UnwatchFolder(folderPath);
         await _catalog.RemoveWatchedFolderAsync(folderId).ConfigureAwait(false);
-        if (SelectedFolderId == folderId)
+        if (ClipboardFolder is not null && IsFolderPathEqualOrChild(folderPath, ClipboardFolder.Path))
+        {
+            ClipboardFolder = null;
+        }
+        if (SelectedFolderId.HasValue &&
+            (_folderPathCache.TryGetValue(SelectedFolderId.Value, out var selPath)
+                ? IsFolderPathEqualOrChild(folderPath, selPath)
+                : SelectedFolderId == folderId))
         {
             PostOnUi(() => SelectNavFilter(ActiveNavFilter.AllMedia));
         }
+        _mediaPathCache.Clear();
+        _mediaDetailsCache.Clear();
         await RefreshSidebarAsync().ConfigureAwait(false);
         await ExecuteQueryAsync().ConfigureAwait(false);
+        PostOnUi(() => StatusText = $"Removed '{Path.GetFileName(folderPath.TrimEnd('\\', '/'))}' from WinPic library (files on disk were not deleted).");
+    }
+
+    public void ToggleFolderExpanded(int folderId)
+    {
+        if (!_collapsedFolderIds.Remove(folderId))
+        {
+            _collapsedFolderIds.Add(folderId);
+        }
+        RebuildVisibleFoldersAndNotify();
+    }
+
+    public void SetFolderExpanded(int folderId, bool expanded)
+    {
+        if (expanded) _collapsedFolderIds.Remove(folderId);
+        else _collapsedFolderIds.Add(folderId);
+        RebuildVisibleFoldersAndNotify();
+    }
+
+    public void ExpandAllFolders()
+    {
+        _collapsedFolderIds.Clear();
+        RebuildVisibleFoldersAndNotify();
+    }
+
+    public void CollapseAllFolders()
+    {
+        _collapsedFolderIds.Clear();
+        foreach (var f in WatchedFolders)
+        {
+            if (f.HasChildren)
+            {
+                _collapsedFolderIds.Add(f.FolderId);
+            }
+        }
+        RebuildVisibleFoldersAndNotify();
+    }
+
+    public void CutFolder(FolderNode folder)
+    {
+        ClipboardFolder = folder;
+        ClipboardIsCut = true;
+        StatusText = $"Cut folder '{folder.Name}'. Right-click a destination folder and choose Paste to move it.";
+    }
+
+    public void CopyFolder(FolderNode folder)
+    {
+        ClipboardFolder = folder;
+        ClipboardIsCut = false;
+        StatusText = $"Copied folder '{folder.Name}'. Right-click a destination folder and choose Paste to duplicate it.";
+    }
+
+    public async Task<(bool Success, string? Error)> CreateSubfolderAsync(FolderNode parentFolder, string newFolderName)
+    {
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(2).Ticks);
+        var (newPath, err) = await _fileOps.CreateSubdirectoryAsync(parentFolder.Path, newFolderName).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(newPath)) return (false, err);
+
+        await _catalog.GetOrCreateFolderIdAsync(newPath, parentFolder.FolderId, isWatchedRoot: false).ConfigureAwait(false);
+        _collapsedFolderIds.Remove(parentFolder.FolderId);
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        PostOnUi(() => StatusText = $"Created subfolder '{Path.GetFileName(newPath)}'.");
+        return (true, null);
+    }
+
+    public async Task<(bool Success, string? Error)> RenameFolderAsync(FolderNode folder, string newName)
+    {
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+        if (folder.IsWatchedRoot)
+        {
+            _watcher.UnwatchFolder(folder.Path);
+        }
+
+        var (newPath, err) = await _fileOps.RenameDirectoryAsync(folder.Path, newName).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(newPath))
+        {
+            if (folder.IsWatchedRoot && Directory.Exists(folder.Path))
+            {
+                _watcher.WatchFolder(folder.Path);
+            }
+            return (false, err);
+        }
+
+        await _catalog.RenameOrMoveFolderPathAsync(folder.FolderId, newPath).ConfigureAwait(false);
+        if (folder.IsWatchedRoot)
+        {
+            _watcher.WatchFolder(newPath);
+        }
+
+        if (ClipboardFolder?.FolderId == folder.FolderId)
+        {
+            ClipboardFolder = null;
+        }
+
+        _mediaPathCache.Clear();
+        _mediaDetailsCache.Clear();
+        ViewerPreload.Clear();
+        await RefreshSidebarAsync().ConfigureAwait(false);
+
+        if (SelectedFolderId == folder.FolderId)
+        {
+            var displayName = Path.GetFileName(newPath.TrimEnd('\\', '/'));
+            PostOnUi(() => ActiveHeaderTitle = displayName);
+        }
+
+        await ExecuteQueryAsync().ConfigureAwait(false);
+        PostOnUi(() => StatusText = $"Renamed folder to '{Path.GetFileName(newPath.TrimEnd('\\', '/'))}'.");
+        return (true, null);
+    }
+
+    public async Task<(bool Success, string? Error)> PasteFolderIntoAsync(FolderNode targetFolder)
+    {
+        var source = ClipboardFolder;
+        if (source is null) return (false, "No folder is on the clipboard.");
+
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(4).Ticks);
+
+        if (ClipboardIsCut)
+        {
+            if (source.IsWatchedRoot)
+            {
+                _watcher.UnwatchFolder(source.Path);
+            }
+
+            var (newPath, err) = await _fileOps.MoveDirectoryAsync(source.Path, targetFolder.Path).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(newPath))
+            {
+                if (source.IsWatchedRoot && Directory.Exists(source.Path))
+                {
+                    _watcher.WatchFolder(source.Path);
+                }
+                return (false, err);
+            }
+
+            await _catalog.RenameOrMoveFolderPathAsync(source.FolderId, newPath, targetFolder.FolderId).ConfigureAwait(false);
+            ClipboardFolder = null;
+            ClipboardIsCut = false;
+            _collapsedFolderIds.Remove(targetFolder.FolderId);
+
+            _mediaPathCache.Clear();
+            _mediaDetailsCache.Clear();
+            ViewerPreload.Clear();
+            await RefreshSidebarAsync().ConfigureAwait(false);
+            await ExecuteQueryAsync().ConfigureAwait(false);
+            PostOnUi(() => StatusText = $"Moved '{source.Name}' into '{targetFolder.Name}'.");
+            return (true, null);
+        }
+        else
+        {
+            PostOnUi(() => StatusText = $"Copying '{source.Name}' into '{targetFolder.Name}'...");
+            var (newPath, err) = await _fileOps.CopyDirectoryAsync(source.Path, targetFolder.Path).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(newPath)) return (false, err);
+
+            await _catalog.GetOrCreateFolderIdAsync(newPath, targetFolder.FolderId, isWatchedRoot: false).ConfigureAwait(false);
+            _collapsedFolderIds.Remove(targetFolder.FolderId);
+            await RefreshSidebarAsync().ConfigureAwait(false);
+
+            StartBackgroundScan(ct => _indexer.ScanFolderAsync(newPath, ct));
+            PostOnUi(() => StatusText = $"Copied '{source.Name}' into '{targetFolder.Name}' and indexing contents...");
+            return (true, null);
+        }
+    }
+
+    public async Task<(bool Success, string? Error)> DeleteFolderToRecycleBinAsync(FolderNode folder)
+    {
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+        if (folder.IsWatchedRoot)
+        {
+            _watcher.UnwatchFolder(folder.Path);
+        }
+
+        var (ok, err) = await _fileOps.MoveDirectoryToRecycleBinAsync(folder.Path).ConfigureAwait(false);
+        if (!ok)
+        {
+            if (folder.IsWatchedRoot && Directory.Exists(folder.Path))
+            {
+                _watcher.WatchFolder(folder.Path);
+            }
+            return (false, err);
+        }
+
+        await _catalog.RemoveWatchedFolderAsync(folder.FolderId).ConfigureAwait(false);
+        if (ClipboardFolder is not null && IsFolderPathEqualOrChild(folder.Path, ClipboardFolder.Path))
+        {
+            ClipboardFolder = null;
+        }
+        if (SelectedFolderId.HasValue &&
+            (_folderPathCache.TryGetValue(SelectedFolderId.Value, out var selPath)
+                ? IsFolderPathEqualOrChild(folder.Path, selPath)
+                : SelectedFolderId == folder.FolderId))
+        {
+            PostOnUi(() => SelectNavFilter(ActiveNavFilter.AllMedia));
+        }
+
+        _mediaPathCache.Clear();
+        _mediaDetailsCache.Clear();
+        ViewerPreload.Clear();
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        await ExecuteQueryAsync().ConfigureAwait(false);
+        PostOnUi(() => StatusText = $"Moved folder '{folder.Name}' to Recycle Bin.");
+        return (true, null);
+    }
+
+    private void RebuildVisibleFoldersAndNotify()
+    {
+        var desired = BuildVisibleFolders(WatchedFolders, _collapsedFolderIds);
+        PostOnUi(() =>
+        {
+            SyncVisibleFoldersInPlace(desired);
+            SidebarUpdated?.Invoke(this, EventArgs.Empty);
+        });
+    }
+
+    private void SyncVisibleFoldersInPlace(IReadOnlyList<FolderNode> desired)
+    {
+        var desiredIds = new HashSet<int>(desired.Count);
+        for (var i = 0; i < desired.Count; i++)
+        {
+            desiredIds.Add(desired[i].FolderId);
+        }
+
+        // 1. Remove collapsed/deleted rows in reverse order (leaves untouched rows above intact)
+        for (var i = VisibleFolders.Count - 1; i >= 0; i--)
+        {
+            if (!desiredIds.Contains(VisibleFolders[i].FolderId))
+            {
+                VisibleFolders.RemoveAt(i);
+            }
+        }
+
+        // 2. Insert newly expanded rows or update existing rows in-place (preserving ListView scroll position!)
+        for (var i = 0; i < desired.Count; i++)
+        {
+            var src = desired[i];
+            if (i < VisibleFolders.Count && VisibleFolders[i].FolderId == src.FolderId)
+            {
+                UpdateFolderNodeInPlace(VisibleFolders[i], src);
+                continue;
+            }
+
+            var existingIdx = -1;
+            for (var j = i + 1; j < VisibleFolders.Count; j++)
+            {
+                if (VisibleFolders[j].FolderId == src.FolderId)
+                {
+                    existingIdx = j;
+                    break;
+                }
+            }
+
+            if (existingIdx >= 0)
+            {
+                VisibleFolders.Move(existingIdx, i);
+                UpdateFolderNodeInPlace(VisibleFolders[i], src);
+            }
+            else
+            {
+                VisibleFolders.Insert(i, src);
+            }
+        }
+    }
+
+    private static void UpdateFolderNodeInPlace(FolderNode target, FolderNode source)
+    {
+        target.Path = source.Path;
+        target.Name = source.Name;
+        target.ParentFolderId = source.ParentFolderId;
+        target.IsWatchedRoot = source.IsWatchedRoot;
+        target.Depth = source.Depth;
+        target.HasChildren = source.HasChildren;
+        target.IsExpanded = source.IsExpanded;
+        target.ItemCount = source.ItemCount;
+        target.LastScannedUtcTicks = source.LastScannedUtcTicks;
+    }
+
+    private static List<FolderNode> BuildVisibleFolders(IReadOnlyList<FolderNode> all, HashSet<int> collapsedIds)
+    {
+        var visible = new List<FolderNode>(all.Count);
+        int? hiddenBelowDepth = null;
+
+        for (var i = 0; i < all.Count; i++)
+        {
+            var f = all[i];
+            if (hiddenBelowDepth.HasValue)
+            {
+                if (f.Depth > hiddenBelowDepth.Value) continue;
+                hiddenBelowDepth = null;
+            }
+
+            var expanded = !collapsedIds.Contains(f.FolderId);
+            f.IsExpanded = expanded;
+            visible.Add(f);
+
+            if (f.HasChildren && !expanded)
+            {
+                hiddenBelowDepth = f.Depth;
+            }
+        }
+
+        return visible;
+    }
+
+    private static bool IsFolderPathEqualOrChild(string parentPath, string candidatePath)
+    {
+        var p = parentPath.TrimEnd('\\', '/');
+        var c = candidatePath.TrimEnd('\\', '/');
+        if (string.Equals(p, c, StringComparison.OrdinalIgnoreCase)) return true;
+        return c.StartsWith(p + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
     public void SelectNavFilter(ActiveNavFilter filter, int? folderId = null, string? tagName = null, string? title = null)
@@ -1598,6 +1948,311 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    // ─── Phase 3: Non-Destructive Photo Editor, Batch Export & Video Trimming ───
+
+    public Task<PhotoEditRecipe?> GetEditRecipeAsync(int mediaId, CancellationToken ct = default)
+        => _catalog.GetEditRecipeAsync(mediaId, ct);
+
+    public async Task SaveEditRecipeAsync(int mediaId, PhotoEditRecipe? recipe, DecodedImageBuffer? renderedPreview = null)
+    {
+        var effectiveRecipe = recipe is null || recipe.IsIdentity ? null : recipe.Clone();
+        await _catalog.SaveEditRecipeAsync(mediaId, effectiveRecipe).ConfigureAwait(false);
+        ViewerPreload.Invalidate(mediaId);
+        _mediaDetailsCache.Remove(mediaId);
+
+        if (effectiveRecipe is not null)
+        {
+            byte[]? thumbBytes = null;
+            if (renderedPreview is not null)
+            {
+                thumbBytes = _photoEditService.EncodePreviewThumbnail(renderedPreview, 320, 82);
+            }
+            else
+            {
+                var item = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
+                if (item is not null && File.Exists(item.FilePath))
+                {
+                    var decoded = await _imageDecoder.DecodeBgraAsync(item.FilePath, item.MediaType, 480).ConfigureAwait(false);
+                    if (decoded is not null)
+                    {
+                        var (rendered, _) = _photoEditService.Render(decoded, effectiveRecipe);
+                        thumbBytes = _photoEditService.EncodePreviewThumbnail(rendered, 320, 82);
+                    }
+                }
+            }
+
+            if (thumbBytes is { Length: > 0 })
+            {
+                await ThumbnailScheduler.UpdateCachedThumbnailAsync(mediaId, thumbBytes).ConfigureAwait(false);
+            }
+            else
+            {
+                await ThumbnailScheduler.InvalidateAsync(mediaId).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            await ThumbnailScheduler.InvalidateAsync(mediaId).ConfigureAwait(false);
+        }
+
+        var updated = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
+        if (updated is not null)
+        {
+            _mediaDetailsCache.Set(mediaId, updated, 1);
+        }
+
+        PostOnUi(() =>
+        {
+            if (updated is not null)
+            {
+                if (SelectedMediaId == mediaId)
+                {
+                    SelectedMedia = updated;
+                }
+                MediaDetailsUpdated?.Invoke(this, updated);
+            }
+            MediaThumbnailInvalidated?.Invoke(this, mediaId);
+            StatusText = effectiveRecipe is null
+                ? "Non-destructive edits cleared."
+                : "Non-destructive edits saved (original untouched).";
+        });
+    }
+
+    public async Task<(bool Success, string? Error)> SaveEditedOverOriginalAsync(int mediaId, PhotoEditRecipe recipe)
+    {
+        var item = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
+        if (item is null) return (false, "Media item not found.");
+
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+        var (ok, err) = await _photoEditService.SaveOverOriginalAsync(item.FilePath, item.MediaType, recipe).ConfigureAwait(false);
+        if (!ok) return (false, err);
+
+        // Pixels are now baked into the file (with untouched backup in .winpic_originals/), so clear the stacked recipe
+        await _catalog.SaveEditRecipeAsync(mediaId, null).ConfigureAwait(false);
+        await ThumbnailScheduler.InvalidateAsync(mediaId).ConfigureAwait(false);
+        ViewerPreload.Invalidate(mediaId);
+        _mediaDetailsCache.Remove(mediaId);
+
+        // Refresh file size & pixel dimensions in catalog
+        try
+        {
+            var meta = await _metadataReader.ReadAsync(item.FilePath, item.MediaType).ConfigureAwait(false);
+            await _catalog.BulkUpdateMetadataAsync(new[] { (mediaId, meta) }).ConfigureAwait(false);
+        }
+        catch { }
+
+        var updated = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
+        if (updated is not null)
+        {
+            _mediaDetailsCache.Set(mediaId, updated, 1);
+        }
+
+        PostOnUi(() =>
+        {
+            if (updated is not null)
+            {
+                if (SelectedMediaId == mediaId) SelectedMedia = updated;
+                MediaDetailsUpdated?.Invoke(this, updated);
+            }
+            MediaThumbnailInvalidated?.Invoke(this, mediaId);
+            StatusText = $"Saved changes to {item.FileName} (original safely backed up in .winpic_originals).";
+        });
+
+        return (true, null);
+    }
+
+    public async Task<(bool Success, string? Error)> RevertToOriginalAsync(int mediaId)
+    {
+        var item = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
+        if (item is null) return (false, "Media item not found.");
+
+        var restoredFile = false;
+        if (_photoEditService.HasOriginalBackup(item.FilePath))
+        {
+            Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+            var (ok, err) = await _photoEditService.RevertOriginalBackupAsync(item.FilePath).ConfigureAwait(false);
+            if (!ok) return (false, err);
+            restoredFile = true;
+
+            try
+            {
+                var meta = await _metadataReader.ReadAsync(item.FilePath, item.MediaType).ConfigureAwait(false);
+                await _catalog.BulkUpdateMetadataAsync(new[] { (mediaId, meta) }).ConfigureAwait(false);
+            }
+            catch { }
+        }
+
+        await _catalog.SaveEditRecipeAsync(mediaId, null).ConfigureAwait(false);
+        await ThumbnailScheduler.InvalidateAsync(mediaId).ConfigureAwait(false);
+        ViewerPreload.Invalidate(mediaId);
+        _mediaDetailsCache.Remove(mediaId);
+
+        var updated = await _catalog.GetMediaByIdAsync(mediaId).ConfigureAwait(false);
+        if (updated is not null)
+        {
+            _mediaDetailsCache.Set(mediaId, updated, 1);
+        }
+
+        PostOnUi(() =>
+        {
+            if (updated is not null)
+            {
+                if (SelectedMediaId == mediaId) SelectedMedia = updated;
+                MediaDetailsUpdated?.Invoke(this, updated);
+            }
+            MediaThumbnailInvalidated?.Invoke(this, mediaId);
+            StatusText = restoredFile
+                ? $"Reverted {item.FileName} to original backup."
+                : $"Cleared non-destructive edits on {item.FileName}.";
+        });
+
+        return (true, null);
+    }
+
+    public async Task<bool> CopyEditRecipeFromMediaAsync(int mediaId)
+    {
+        var recipe = await _catalog.GetEditRecipeAsync(mediaId).ConfigureAwait(false);
+        if (recipe is null || recipe.IsIdentity)
+        {
+            PostOnUi(() => StatusText = "This photo has no non-destructive edits to copy.");
+            return false;
+        }
+
+        PostOnUi(() =>
+        {
+            CopiedEditRecipe = recipe.Clone();
+            StatusText = "Copied photo edit settings to clipboard.";
+        });
+        return true;
+    }
+
+    public async Task<int> PasteCopiedEditsAsync(IReadOnlyList<int> mediaIds)
+    {
+        var recipe = CopiedEditRecipe;
+        if (recipe is null || recipe.IsIdentity || mediaIds.Count == 0) return 0;
+
+        var batch = await _catalog.GetMediaBatchByIdsAsync(mediaIds).ConfigureAwait(false);
+        var applied = 0;
+
+        foreach (var id in mediaIds.Distinct())
+        {
+            if (!batch.TryGetValue(id, out var item) || item.MediaType == MediaType.Video) continue;
+
+            // Paste tone/color/detail/preset adjustments (excluding photo-specific retouch clicks & crop)
+            var pasted = recipe.Clone();
+            pasted.RetouchOps.Clear();
+            await SaveEditRecipeAsync(id, pasted).ConfigureAwait(false);
+            applied++;
+        }
+
+        PostOnUi(() => StatusText = $"Applied copied edits to {applied:N0} {(applied == 1 ? "photo" : "photos")}.");
+        return applied;
+    }
+
+    public async Task<(int Exported, int Failed, string? LastError)> BatchExportPhotosAsync(
+        IReadOnlyList<MediaItem> items,
+        BatchExportOptions options,
+        IProgress<(int Done, int Total, string FileName)>? progress = null,
+        CancellationToken ct = default)
+    {
+        var photoItems = items.Where(i => i.MediaType != MediaType.Video).ToList();
+        var exported = 0;
+        var failed = 0;
+        string? lastError = null;
+
+        for (var i = 0; i < photoItems.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var item = photoItems[i];
+            progress?.Report((i, photoItems.Count, item.FileName));
+
+            PhotoEditRecipe? recipe = null;
+            if (options.ApplyNonDestructiveEdits)
+            {
+                recipe = await _catalog.GetEditRecipeAsync(item.MediaId, ct).ConfigureAwait(false);
+            }
+
+            var (outPath, err) = await _photoEditService.ExportEditedPhotoAsync(
+                item.FilePath,
+                item.MediaType,
+                recipe,
+                options,
+                ct).ConfigureAwait(false);
+
+            if (!string.IsNullOrEmpty(outPath)) exported++;
+            else
+            {
+                failed++;
+                lastError = err;
+            }
+        }
+
+        progress?.Report((photoItems.Count, photoItems.Count, "Done"));
+        PostOnUi(() =>
+        {
+            StatusText = failed == 0
+                ? $"Exported {exported:N0} {(exported == 1 ? "photo" : "photos")} to {options.DestinationFolder}"
+                : $"Exported {exported:N0} photos ({failed:N0} failed: {lastError})";
+        });
+
+        return (exported, failed, lastError);
+    }
+
+    public async Task<(string? OutputPath, string? Error)> TrimVideoAsync(
+        MediaItem videoItem,
+        double startSeconds,
+        double endSeconds,
+        bool losslessStreamCopy,
+        CancellationToken ct = default)
+    {
+        if (videoItem.MediaType != MediaType.Video)
+            return (null, "Selected item is not a video.");
+
+        var dir = Path.GetDirectoryName(videoItem.FilePath) ?? string.Empty;
+        var stem = Path.GetFileNameWithoutExtension(videoItem.FilePath);
+        var ext = losslessStreamCopy ? Path.GetExtension(videoItem.FilePath) : ".mp4";
+        if (string.IsNullOrEmpty(ext)) ext = ".mp4";
+
+        var outputPath = Path.Combine(dir, $"{stem} - Trimmed{ext}");
+        var counter = 2;
+        while (File.Exists(outputPath))
+        {
+            outputPath = Path.Combine(dir, $"{stem} - Trimmed ({counter++}){ext}");
+        }
+
+        PostOnUi(() => StatusText = losslessStreamCopy
+            ? $"Trimming {videoItem.FileName} (lossless stream copy)..."
+            : $"Trimming {videoItem.FileName} (frame-accurate H.264 re-encode)...");
+
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+        var (ok, err) = await _videoProcessor.TrimVideoAsync(
+            videoItem.FilePath,
+            outputPath,
+            startSeconds,
+            endSeconds,
+            losslessStreamCopy,
+            ct).ConfigureAwait(false);
+
+        if (!ok)
+        {
+            PostOnUi(() => StatusText = $"Video trim failed: {err}");
+            return (null, err);
+        }
+
+        var newId = await IndexSingleNewFileAsync(outputPath, videoItem).ConfigureAwait(false);
+        _mediaDetailsCache.Clear();
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        await ExecuteQueryAsync().ConfigureAwait(false);
+
+        if (newId > 0 && !IsViewerMode)
+        {
+            await SelectMediaAsync(newId).ConfigureAwait(false);
+        }
+
+        PostOnUi(() => StatusText = $"Saved trimmed video: {Path.GetFileName(outputPath)}");
+        return (outputPath, null);
+    }
+
     public async Task AfterBatchRenameOrImportAsync()
     {
         _mediaPathCache.Clear();
@@ -1683,6 +2338,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             await RunOnUiAsync(() =>
             {
                 WatchedFolders = folders;
+                SyncVisibleFoldersInPlace(BuildVisibleFolders(folders, _collapsedFolderIds));
                 TagHierarchy = tagTree;
                 SidebarUpdated?.Invoke(this, EventArgs.Empty);
             }).ConfigureAwait(false);

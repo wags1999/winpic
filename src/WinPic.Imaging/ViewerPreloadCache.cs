@@ -81,6 +81,8 @@ public sealed class ViewerPreloadCache : IDisposable
         }, ct);
     }
 
+    public void Invalidate(int mediaId) => _cache.Remove(mediaId);
+
     public void Clear() => _cache.Clear();
 
     public void Dispose()

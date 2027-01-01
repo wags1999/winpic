@@ -210,6 +210,25 @@ public sealed partial class MediaTileControl : UserControl
         UpdateCaptionVisuals();
     }
 
+    public void ReloadThumbnail()
+    {
+        if (_slot.MediaId <= 0 || string.IsNullOrEmpty(_filePath) || _scheduler is null) return;
+
+        _loadCts?.Cancel();
+        _loadCts?.Dispose();
+        _loadCts = null;
+
+        if (_scheduler.TryGetCachedThumbnailFast(_slot.MediaId, out var cachedBytes))
+        {
+            _ = SetImageBytesAsync(cachedBytes, _slot.MediaId, CancellationToken.None);
+            return;
+        }
+
+        _loadCts = new CancellationTokenSource();
+        var ct = _loadCts.Token;
+        _ = LoadThumbnailAsync(_slot.MediaId, _filePath, _slot.MediaType, _scheduler, ct);
+    }
+
     private void ApplyViewModeLayout()
     {
         var isDetails = _viewMode == GalleryViewMode.Details;

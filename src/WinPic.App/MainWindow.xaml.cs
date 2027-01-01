@@ -137,7 +137,7 @@ public sealed partial class MainWindow : Window
         _tileSizeDebounceTimer.IsRepeating = false;
         _tileSizeDebounceTimer.Tick += (_, _) => RebuildGalleryRows();
 
-        FoldersListView.ItemsSource = _vm.WatchedFolders;
+        FoldersListView.ItemsSource = _vm.VisibleFolders;
 
         SidebarSplitter.CoordinateReference = RootGrid;
         SidebarSplitter.GetCurrentWidth = () => SidebarColumn.ActualWidth > 0 ? SidebarColumn.ActualWidth : SidebarColumn.Width.Value;
@@ -177,6 +177,16 @@ public sealed partial class MainWindow : Window
                 }
             }
         });
+        _vm.MediaThumbnailInvalidated += (_, mediaId) => DispatcherQueue.TryEnqueue(() =>
+        {
+            foreach (var tile in _realizedTiles.Keys)
+            {
+                if (tile.MediaId == mediaId)
+                {
+                    tile.ReloadThumbnail();
+                }
+            }
+        });
         _vm.SelectionChanged += (_, _) => DispatcherQueue.TryEnqueue(() =>
         {
             UpdateTileSelectionVisuals();
@@ -189,7 +199,12 @@ public sealed partial class MainWindow : Window
         _vm.FiltersChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateFilterChipsUi);
         _vm.SidebarUpdated += (_, _) => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
-            FoldersListView.ItemsSource = _vm.WatchedFolders;
+            if (_vm.SelectedFolderId.HasValue &&
+                (FoldersListView.SelectedItem as FolderNode)?.FolderId != _vm.SelectedFolderId.Value)
+            {
+                var match = _vm.VisibleFolders.FirstOrDefault(f => f.FolderId == _vm.SelectedFolderId.Value);
+                if (match is not null) FoldersListView.SelectedItem = match;
+            }
             if (BrowseTagsListView is not null)
             {
                 BrowseTagsListView.ItemsSource = _vm.TagHierarchy;
@@ -866,6 +881,69 @@ public sealed partial class MainWindow : Window
             menuItems.Add(openItem);
         }
 
+        // Phase 3: Edit Photo / Copy & Paste Edits / Batch Export / Trim Video
+        if (isSingle && first.MediaType != MediaType.Video)
+        {
+            var editItem = new MenuFlyoutItem
+            {
+                Text = "Edit Photo... (E)",
+                Icon = new FontIcon { Glyph = "\uE70F" }
+            };
+            editItem.Click += (_, _) => _ = OpenPhotoEditorForItemAsync(first);
+            menuItems.Add(editItem);
+
+            var copyEditsItem = new MenuFlyoutItem
+            {
+                Text = "Copy Edits",
+                Icon = new FontIcon { Glyph = "\uE8C8" }
+            };
+            copyEditsItem.Click += (_, _) => _ = _vm.CopyEditRecipeFromMediaAsync(first.MediaId);
+            menuItems.Add(copyEditsItem);
+        }
+
+        var hasAnyPhotos = selectedItems.Any(i => i.MediaType != MediaType.Video);
+        if (hasAnyPhotos && _vm.HasCopiedEditRecipe)
+        {
+            var pasteEditsItem = new MenuFlyoutItem
+            {
+                Text = isSingle ? "Paste Edits" : $"Paste Edits ({selectedItems.Count(i => i.MediaType != MediaType.Video):N0} photos)",
+                Icon = new FontIcon { Glyph = "\uE77F" }
+            };
+            pasteEditsItem.Click += (_, _) => _ = _vm.PasteCopiedEditsAsync(selectedIds);
+            menuItems.Add(pasteEditsItem);
+        }
+
+        if (hasAnyPhotos)
+        {
+            var exportItem = new MenuFlyoutItem
+            {
+                Text = isSingle ? "Export / Resize..." : $"Batch Export / Resize ({selectedItems.Count(i => i.MediaType != MediaType.Video):N0})...",
+                Icon = new FontIcon { Glyph = "\uEDE1" }
+            };
+            var capturedItems = selectedItems.ToList();
+            exportItem.Click += (_, _) => _ = Phase3Dialogs.ShowBatchExportDialogAsync(this, RootGrid.XamlRoot, _vm, capturedItems);
+            menuItems.Add(exportItem);
+        }
+
+        if (isSingle && first.MediaType == MediaType.Video)
+        {
+            var trimItem = new MenuFlyoutItem
+            {
+                Text = "Trim Video...",
+                Icon = new FontIcon { Glyph = "\uE8C6" }
+            };
+            trimItem.Click += (_, _) =>
+            {
+                double? posSec = null;
+                if (isViewerMode && ViewerVideoPlayer.MediaPlayer?.PlaybackSession is { } session)
+                {
+                    posSec = session.Position.TotalSeconds;
+                }
+                _ = Phase3Dialogs.ShowVideoTrimDialogAsync(RootGrid.XamlRoot, _vm, first, posSec);
+            };
+            menuItems.Add(trimItem);
+        }
+
         if (isViewerMode)
         {
             // Rating >
@@ -1450,6 +1528,8 @@ public sealed partial class MainWindow : Window
 
             if (item.MediaType == MediaType.Video)
             {
+                EditPhotoViewerBtn.Visibility = Visibility.Collapsed;
+                ExportViewerBtn.Visibility = Visibility.Collapsed;
                 PhotoZoomViewer.Visibility = Visibility.Collapsed;
                 ViewerVideoPlayer.Visibility = Visibility.Visible;
                 ViewerVideoPlayer.Stretch = Stretch.Uniform;
@@ -1463,6 +1543,8 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            EditPhotoViewerBtn.Visibility = Visibility.Visible;
+            ExportViewerBtn.Visibility = Visibility.Visible;
             ViewerVideoPlayer.Visibility = Visibility.Collapsed;
             VideoToolsBar.Visibility = Visibility.Collapsed;
             PhotoZoomViewer.Visibility = Visibility.Visible;
@@ -1471,6 +1553,16 @@ public sealed partial class MainWindow : Window
 
             var decoded = await _vm.ViewerPreload.GetOrDecodeAsync(item.MediaId, item.FilePath, item.MediaType, 2560, ct);
             if (ct.IsCancellationRequested || decoded is null) return;
+
+            // Apply non-destructive PhotoEditRecipe seamlessly if saved in SQLite EditRecipes
+            var recipe = await _vm.GetEditRecipeAsync(item.MediaId, ct);
+            if (recipe is not null && !recipe.IsIdentity)
+            {
+                var capturedDecoded = decoded;
+                decoded = await Task.Run(() => _vm.PhotoEditService.Render(capturedDecoded, recipe, ct).Rendered, ct);
+                if (ct.IsCancellationRequested) return;
+                ViewerTitleText.Text = $"{item.FileName}  ({decoded.Width} × {decoded.Height}) · Edited";
+            }
 
             var wb = new WriteableBitmap(decoded.Width, decoded.Height);
             using (var pixelStream = wb.PixelBuffer.AsStream())
@@ -1851,6 +1943,327 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnFolderChevronClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: int folderId })
+        {
+            _vm.ToggleFolderExpanded(folderId);
+        }
+    }
+
+    private void OnExpandAllFoldersClicked(object sender, RoutedEventArgs e) => _vm.ExpandAllFolders();
+    private void OnCollapseAllFoldersClicked(object sender, RoutedEventArgs e) => _vm.CollapseAllFolders();
+
+    private static FolderNode? ResolveFolderFromSource(object? originalSource)
+    {
+        if (originalSource is FrameworkElement fe && fe.DataContext is FolderNode direct)
+            return direct;
+        var lvi = FindVisualAncestor<ListViewItem>(originalSource as DependencyObject);
+        return lvi?.Content as FolderNode ?? lvi?.DataContext as FolderNode;
+    }
+
+    private void OnFolderListDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        var folder = ResolveFolderFromSource(e.OriginalSource);
+        if (folder is not null && folder.HasChildren)
+        {
+            _vm.ToggleFolderExpanded(folder.FolderId);
+            e.Handled = true;
+        }
+    }
+
+    private void OnFolderListRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        e.Handled = true;
+        var folder = ResolveFolderFromSource(e.OriginalSource);
+        var flyout = new MenuFlyout();
+
+        if (folder is null)
+        {
+            var addItem = new MenuFlyoutItem { Text = "Add Folder to Library...", Icon = new FontIcon { Glyph = "\uE8F4" } };
+            addItem.Click += (_, _) => OnAddFolderClicked(this, new RoutedEventArgs());
+            var expAll = new MenuFlyoutItem { Text = "Expand All", Icon = new FontIcon { Glyph = "\uE70D" } };
+            expAll.Click += (_, _) => _vm.ExpandAllFolders();
+            var colAll = new MenuFlyoutItem { Text = "Collapse All", Icon = new FontIcon { Glyph = "\uE76C" } };
+            colAll.Click += (_, _) => _vm.CollapseAllFolders();
+            flyout.Items.Add(addItem);
+            flyout.Items.Add(new MenuFlyoutSeparator());
+            flyout.Items.Add(expAll);
+            flyout.Items.Add(colAll);
+            flyout.ShowAt(FoldersListView, e.GetPosition(FoldersListView));
+            return;
+        }
+
+        // Expand / Collapse
+        if (folder.HasChildren)
+        {
+            var toggleItem = new MenuFlyoutItem
+            {
+                Text = folder.IsExpanded ? "Collapse" : "Expand",
+                Icon = new FontIcon { Glyph = folder.IsExpanded ? "\uE76C" : "\uE70D" }
+            };
+            toggleItem.Click += (_, _) => _vm.ToggleFolderExpanded(folder.FolderId);
+            flyout.Items.Add(toggleItem);
+        }
+
+        var expandAllItem = new MenuFlyoutItem { Text = "Expand All" };
+        expandAllItem.Click += (_, _) => _vm.ExpandAllFolders();
+        var collapseAllItem = new MenuFlyoutItem { Text = "Collapse All" };
+        collapseAllItem.Click += (_, _) => _vm.CollapseAllFolders();
+        flyout.Items.Add(expandAllItem);
+        flyout.Items.Add(collapseAllItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        // Create / Rename
+        var newSubItem = new MenuFlyoutItem
+        {
+            Text = "New Subfolder...",
+            Icon = new FontIcon { Glyph = "\uE8F4" }
+        };
+        newSubItem.Click += (_, _) => _ = PromptCreateSubfolderAsync(folder);
+        flyout.Items.Add(newSubItem);
+
+        var renameItem = new MenuFlyoutItem
+        {
+            Text = "Rename...",
+            Icon = new FontIcon { Glyph = "\uE8AC" }
+        };
+        renameItem.Click += (_, _) => _ = PromptRenameFolderAsync(folder);
+        flyout.Items.Add(renameItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        // Cut / Copy / Paste
+        var cutItem = new MenuFlyoutItem
+        {
+            Text = "Cut",
+            Icon = new FontIcon { Glyph = "\uE8C6" }
+        };
+        cutItem.Click += (_, _) => _vm.CutFolder(folder);
+        flyout.Items.Add(cutItem);
+
+        var copyItem = new MenuFlyoutItem
+        {
+            Text = "Copy",
+            Icon = new FontIcon { Glyph = "\uE8C8" }
+        };
+        copyItem.Click += (_, _) => _vm.CopyFolder(folder);
+        flyout.Items.Add(copyItem);
+
+        var pasteLabel = _vm.ClipboardFolder is not null
+            ? (_vm.ClipboardIsCut ? $"Paste \"{_vm.ClipboardFolder.Name}\" (Move Here)" : $"Paste \"{_vm.ClipboardFolder.Name}\" (Copy Here)")
+            : "Paste";
+        var pasteItem = new MenuFlyoutItem
+        {
+            Text = pasteLabel,
+            IsEnabled = _vm.HasClipboardFolder,
+            Icon = new FontIcon { Glyph = "\uE77F" }
+        };
+        pasteItem.Click += (_, _) => _ = PasteFolderWithFeedbackAsync(folder);
+        flyout.Items.Add(pasteItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        // Explorer / Copy Path
+        var explorerItem = new MenuFlyoutItem
+        {
+            Text = "Open in File Explorer",
+            Icon = new FontIcon { Glyph = "\uE8DA" }
+        };
+        explorerItem.Click += (_, _) =>
+        {
+            try
+            {
+                if (Directory.Exists(folder.Path))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder.Path}\"") { UseShellExecute = true });
+                }
+            }
+            catch { }
+        };
+        flyout.Items.Add(explorerItem);
+
+        var copyPathItem = new MenuFlyoutItem
+        {
+            Text = "Copy Folder Path",
+            Icon = new FontIcon { Glyph = "\uE71B" }
+        };
+        copyPathItem.Click += (_, _) =>
+        {
+            try
+            {
+                var pkg = new DataPackage();
+                pkg.SetText(folder.Path);
+                Clipboard.SetContent(pkg);
+                _vm.StatusText = "Copied folder path to clipboard.";
+            }
+            catch { }
+        };
+        flyout.Items.Add(copyPathItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        // Remove from WinPic Library (non-destructive) — shown for watched root folders
+        if (folder.IsWatchedRoot)
+        {
+            var removeLibraryItem = new MenuFlyoutItem
+            {
+                Text = "Remove from Library...",
+                Icon = new FontIcon { Glyph = "\uE738" }
+            };
+            removeLibraryItem.Click += (_, _) => _ = ConfirmRemoveFolderFromLibraryAsync(folder);
+            flyout.Items.Add(removeLibraryItem);
+        }
+
+        // Delete Folder from disk (moves to Windows Recycle Bin)
+        var deleteFolderItem = new MenuFlyoutItem
+        {
+            Text = "Delete Folder (Recycle Bin)...",
+            Icon = new FontIcon { Glyph = "\uE74D" }
+        };
+        deleteFolderItem.Click += (_, _) => _ = ConfirmDeleteFolderToRecycleBinAsync(folder);
+        flyout.Items.Add(deleteFolderItem);
+
+        flyout.ShowAt(FoldersListView, e.GetPosition(FoldersListView));
+    }
+
+    private async Task PromptCreateSubfolderAsync(FolderNode parent)
+    {
+        var nameBox = new TextBox
+        {
+            PlaceholderText = "New folder name",
+            Text = "New Folder"
+        };
+        nameBox.SelectAll();
+
+        var dialog = new ContentDialog
+        {
+            Title = $"New Subfolder in \"{parent.Name}\"",
+            Content = nameBox,
+            PrimaryButtonText = "Create",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootGrid.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+
+        var (ok, err) = await _vm.CreateSubfolderAsync(parent, nameBox.Text);
+        if (!ok)
+        {
+            await ShowSimpleMessageAsync("Create Folder Failed", err ?? "Could not create subfolder.");
+        }
+    }
+
+    private async Task PromptRenameFolderAsync(FolderNode folder)
+    {
+        var nameBox = new TextBox
+        {
+            Header = "New Folder Name",
+            Text = folder.Name
+        };
+        nameBox.SelectAll();
+
+        var dialog = new ContentDialog
+        {
+            Title = $"Rename Folder \"{folder.Name}\"",
+            Content = nameBox,
+            PrimaryButtonText = "Rename",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootGrid.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+
+        if (_vm.IsViewerMode && _vm.SelectedMedia is not null &&
+            _vm.SelectedMedia.FilePath.StartsWith(folder.Path, StringComparison.OrdinalIgnoreCase))
+        {
+            ViewerVideoPlayer.Source = null;
+        }
+
+        var (ok, err) = await _vm.RenameFolderAsync(folder, nameBox.Text);
+        if (!ok)
+        {
+            await ShowSimpleMessageAsync("Rename Folder Failed", err ?? "Could not rename folder.");
+        }
+    }
+
+    private async Task PasteFolderWithFeedbackAsync(FolderNode targetFolder)
+    {
+        if (_vm.ClipboardIsCut && _vm.ClipboardFolder is not null && _vm.IsViewerMode &&
+            _vm.SelectedMedia is not null &&
+            _vm.SelectedMedia.FilePath.StartsWith(_vm.ClipboardFolder.Path, StringComparison.OrdinalIgnoreCase))
+        {
+            ViewerVideoPlayer.Source = null;
+        }
+
+        var (ok, err) = await _vm.PasteFolderIntoAsync(targetFolder);
+        if (!ok)
+        {
+            await ShowSimpleMessageAsync("Paste Folder Failed", err ?? "Could not paste folder.");
+        }
+    }
+
+    private async Task ConfirmRemoveFolderFromLibraryAsync(FolderNode folder)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = "Remove Folder from WinPic Library",
+            Content = $"Remove \"{folder.Name}\" ({folder.Path}) from WinPic?\n\nYour photos, videos, and folders on disk will NOT be deleted — they will simply stop appearing in WinPic.",
+            PrimaryButtonText = "Remove from Library",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = RootGrid.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        {
+            await _vm.RemoveWatchedFolderAsync(folder.FolderId, folder.Path);
+        }
+    }
+
+    private async Task ConfirmDeleteFolderToRecycleBinAsync(FolderNode folder)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = "Delete Folder",
+            Content = $"Are you sure you want to move the folder \"{folder.Name}\" and ALL photos, videos, and subfolders inside it to the Windows Recycle Bin?\n\nLocation: {folder.Path}",
+            PrimaryButtonText = "Move to Recycle Bin",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = RootGrid.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+
+        if (_vm.IsViewerMode && _vm.SelectedMedia is not null &&
+            _vm.SelectedMedia.FilePath.StartsWith(folder.Path, StringComparison.OrdinalIgnoreCase))
+        {
+            ViewerVideoPlayer.Source = null;
+            ViewerPhotoImage.Source = null;
+        }
+
+        var (ok, err) = await _vm.DeleteFolderToRecycleBinAsync(folder);
+        if (!ok)
+        {
+            await ShowSimpleMessageAsync("Delete Folder Failed", err ?? "Could not move folder to Recycle Bin.");
+        }
+    }
+
+    private async Task ShowSimpleMessageAsync(string title, string message)
+    {
+        var dlg = new ContentDialog
+        {
+            Title = title,
+            Content = message,
+            CloseButtonText = "OK",
+            XamlRoot = RootGrid.XamlRoot
+        };
+        await dlg.ShowAsync();
+    }
+
     private void OnBackToGalleryClicked(object sender, RoutedEventArgs e) => _vm.CloseViewer();
     private void OnPrevItemClicked(object sender, RoutedEventArgs e) => _ = _vm.PreviousItemAsync();
     private void OnNextItemClicked(object sender, RoutedEventArgs e) => _ = _vm.NextItemAsync();
@@ -1915,6 +2328,139 @@ public sealed partial class MainWindow : Window
     private void OnVideoStepForwardClicked(object sender, RoutedEventArgs e)
     {
         if (ViewerVideoPlayer.MediaPlayer is { } mp) { mp.Pause(); mp.StepForwardOneFrame(); }
+    }
+
+    // --- Phase 3: Photo Editor, Batch Export, Video Frame Capture & Trim Handlers ---
+
+    private async void OnEditPhotoClicked(object sender, RoutedEventArgs e)
+    {
+        var item = _vm.SelectedMedia;
+        if (item is null && _vm.SelectedMediaId > 0)
+        {
+            item = await _vm.ResolveMediaItemAsync(_vm.SelectedMediaId);
+        }
+        if (item is null || item.MediaType == MediaType.Video)
+        {
+            _vm.StatusText = "Select a photo to open in the Photo Editor.";
+            return;
+        }
+        await OpenPhotoEditorForItemAsync(item);
+    }
+
+    private async Task OpenPhotoEditorForItemAsync(MediaItem item)
+    {
+        if (item.MediaType == MediaType.Video) return;
+        SearchBox.Visibility = Visibility.Collapsed;
+        await PhotoEditorHost.OpenAsync(_vm, item);
+        if (PhotoEditorHost.Visibility != Visibility.Visible)
+        {
+            SearchBox.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void OnPhotoEditorClosed(object? sender, bool savedOrChanged)
+    {
+        SearchBox.Visibility = Visibility.Visible;
+        if (savedOrChanged && _vm.IsViewerMode && _vm.SelectedMedia is not null)
+        {
+            _ = DisplayViewerItemAsync(_vm.SelectedMedia);
+        }
+    }
+
+    private async void OnPhotoEditorExportRequested(object? sender, (MediaItem Item, PhotoEditRecipe Recipe) e)
+    {
+        try
+        {
+            await Phase3Dialogs.ShowBatchExportDialogAsync(this, RootGrid.XamlRoot, _vm, new[] { e.Item }, e.Recipe);
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"Export error: {ex.Message}";
+        }
+    }
+
+    private async void OnBatchExportClicked(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var items = await _vm.GetSelectedMediaItemsAsync();
+            if (items.Count == 0 && _vm.SelectedMedia is not null)
+            {
+                items = new[] { _vm.SelectedMedia };
+            }
+            await Phase3Dialogs.ShowBatchExportDialogAsync(this, RootGrid.XamlRoot, _vm, items);
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"Export error: {ex.Message}";
+        }
+    }
+
+    private async void OnCopyEditsClicked(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedMediaId <= 0)
+        {
+            _vm.StatusText = "Select a photo first to copy its edits.";
+            return;
+        }
+        await _vm.CopyEditRecipeFromMediaAsync(_vm.SelectedMediaId);
+    }
+
+    private async void OnPasteEditsClicked(object sender, RoutedEventArgs e)
+    {
+        if (!_vm.HasCopiedEditRecipe)
+        {
+            _vm.StatusText = "No copied photo edits available. Edit a photo and choose Copy Edits first.";
+            return;
+        }
+        var ids = _vm.GetSelectedMediaIds();
+        if (ids.Length == 0)
+        {
+            _vm.StatusText = "Select one or more photos to paste edits onto.";
+            return;
+        }
+        await _vm.PasteCopiedEditsAsync(ids);
+        if (_vm.IsViewerMode && _vm.SelectedMedia is not null)
+        {
+            await DisplayViewerItemAsync(_vm.SelectedMedia);
+        }
+    }
+
+    private async void OnVideoCaptureFrameClicked(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedMedia is not { MediaType: MediaType.Video } video) return;
+
+        double? posSec = null;
+        if (ViewerVideoPlayer.MediaPlayer?.PlaybackSession is { } session)
+        {
+            ViewerVideoPlayer.MediaPlayer.Pause();
+            posSec = session.Position.TotalSeconds;
+        }
+
+        await _vm.ConvertMediaItemsAsync(new[] { video.MediaId }, MediaConvertFormat.VideoFrameJpeg, posSec);
+    }
+
+    private async void OnVideoTrimClicked(object sender, RoutedEventArgs e)
+    {
+        var item = _vm.SelectedMedia;
+        if (item is null && _vm.SelectedMediaId > 0)
+        {
+            item = await _vm.ResolveMediaItemAsync(_vm.SelectedMediaId);
+        }
+        if (item is null || item.MediaType != MediaType.Video)
+        {
+            _vm.StatusText = "Select a video to trim.";
+            return;
+        }
+
+        double? posSec = null;
+        if (_vm.IsViewerMode && ViewerVideoPlayer.MediaPlayer?.PlaybackSession is { } session)
+        {
+            ViewerVideoPlayer.MediaPlayer.Pause();
+            posSec = session.Position.TotalSeconds;
+        }
+
+        await Phase3Dialogs.ShowVideoTrimDialogAsync(RootGrid.XamlRoot, _vm, item, posSec);
     }
 
     private void OnRateButtonClicked(object sender, RoutedEventArgs e)
@@ -2069,7 +2615,7 @@ public sealed partial class MainWindow : Window
 
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (SlideshowHost.Visibility == Visibility.Visible) return;
+        if (SlideshowHost.Visibility == Visibility.Visible || PhotoEditorHost.Visibility == Visibility.Visible) return;
 
         // Delete / Backspace -> confirm and move selected item(s) to Recycle Bin (both Gallery AND Single Media View!)
         if ((e.Key == VirtualKey.Delete || e.Key == VirtualKey.Back) &&
@@ -2128,7 +2674,7 @@ public sealed partial class MainWindow : Window
 
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (SlideshowHost.Visibility == Visibility.Visible) return;
+        if (SlideshowHost.Visibility == Visibility.Visible || PhotoEditorHost.Visibility == Visibility.Visible) return;
         var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
         if (focused is TextBox or AutoSuggestBox) return;
 
@@ -2172,6 +2718,10 @@ public sealed partial class MainWindow : Window
                 break;
             case VirtualKey.I:
                 _vm.ToggleInspector();
+                e.Handled = true;
+                break;
+            case VirtualKey.E when _vm.SelectedMediaId > 0:
+                OnEditPhotoClicked(this, new RoutedEventArgs());
                 e.Handled = true;
                 break;
             case VirtualKey.P:

@@ -75,6 +75,7 @@ public partial class App : Application
         services.AddSingleton<IMetadataWriter, SafeMetadataWriter>();
         services.AddSingleton<IMetadataSyncService, BackgroundMetadataSyncService>();
         services.AddSingleton<IImageDecoder, WicSkiaImageDecoder>();
+        services.AddSingleton<IPhotoEditService, PhotoEditPipelineService>();
         services.AddSingleton<IImageAutoRotator, WicImageAutoRotator>();
         services.AddSingleton<IMediaFileOperationsService, WindowsMediaFileOperationsService>();
         services.AddSingleton<ViewportThumbnailScheduler>();

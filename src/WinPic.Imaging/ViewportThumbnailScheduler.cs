@@ -63,6 +63,28 @@ public sealed class ViewportThumbnailScheduler : IDisposable
     public bool TryGetCachedThumbnailFast(int mediaId, out byte[] bytes)
         => _l1GridCache.TryGet(mediaId, out bytes);
 
+    public async Task InvalidateAsync(int mediaId, CancellationToken ct = default)
+    {
+        _l1GridCache.Remove(mediaId);
+        _l1SpriteCache.Remove(mediaId);
+        try
+        {
+            await _l2Cache.DeleteAsync(mediaId, ct).ConfigureAwait(false);
+        }
+        catch { }
+    }
+
+    public async Task UpdateCachedThumbnailAsync(int mediaId, byte[] encodedBytes, CancellationToken ct = default)
+    {
+        if (_disposed || encodedBytes.Length == 0) return;
+        _l1GridCache.Set(mediaId, encodedBytes, encodedBytes.Length);
+        try
+        {
+            await _l2Cache.WriteAsync(mediaId, CacheVariant.GridThumb, encodedBytes, ct).ConfigureAwait(false);
+        }
+        catch { }
+    }
+
     public async Task<byte[]?> GetThumbnailWebpAsync(
         int mediaId,
         string filePath,

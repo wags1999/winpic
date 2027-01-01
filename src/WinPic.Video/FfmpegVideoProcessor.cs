@@ -156,6 +156,54 @@ public sealed class FfmpegVideoProcessor : IVideoProcessor
         }
     }
 
+    public async Task<(bool Success, string? Error)> TrimVideoAsync(
+        string inputPath,
+        string outputPath,
+        double startSeconds,
+        double endSeconds,
+        bool losslessStreamCopy = true,
+        CancellationToken ct = default)
+    {
+        if (!File.Exists(inputPath)) return (false, "Source video not found.");
+        if (string.IsNullOrEmpty(_ffmpegPath))
+        {
+            return (false, "FFmpeg was not found on PATH. Install FFmpeg (e.g. 'winget install Gyan.FFmpeg') to trim videos.");
+        }
+        if (endSeconds <= startSeconds + 0.1)
+        {
+            return (false, "End time must be after start time.");
+        }
+
+        var ext = Path.GetExtension(outputPath);
+        if (string.IsNullOrWhiteSpace(ext)) ext = ".mp4";
+        var tmpPath = outputPath + ".winpic_trim" + ext;
+        var startStr = Math.Max(0, startSeconds).ToString("F3", CultureInfo.InvariantCulture);
+        var durationStr = (endSeconds - Math.Max(0, startSeconds)).ToString("F3", CultureInfo.InvariantCulture);
+
+        try
+        {
+            var args = losslessStreamCopy
+                ? $"-y -hide_banner -loglevel error -ss {startStr} -i \"{inputPath}\" -t {durationStr} -c copy -map 0 -avoid_negative_ts make_zero \"{tmpPath}\""
+                : $"-y -hide_banner -loglevel error -ss {startStr} -i \"{inputPath}\" -t {durationStr} -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart \"{tmpPath}\"";
+
+            var (ok, err) = await RunProcessStatusAsync(_ffmpegPath, args, TimeSpan.FromMinutes(10), ct).ConfigureAwait(false);
+            if (!ok || !File.Exists(tmpPath) || new FileInfo(tmpPath).Length == 0)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                return (false, string.IsNullOrWhiteSpace(err) ? "FFmpeg trim failed." : err.Trim());
+            }
+
+            File.Move(tmpPath, outputPath, overwrite: false);
+            try { File.SetLastWriteTimeUtc(outputPath, File.GetLastWriteTimeUtc(inputPath)); } catch { }
+            return (true, null);
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            return (false, ex.Message);
+        }
+    }
+
     private static async Task<(bool Ok, string StdErr)> RunProcessStatusAsync(string exePath, string args, TimeSpan timeout, CancellationToken ct)
     {
         using var proc = new Process

@@ -87,6 +87,255 @@ public sealed class WindowsMediaFileOperationsService : IMediaFileOperationsServ
         }, ct);
     }
 
+    public Task<(bool Success, string? Error)> MoveDirectoryToRecycleBinAsync(string directoryPath, CancellationToken ct = default)
+    {
+        return Task.Run<(bool Success, string? Error)>(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+            {
+                return (false, "Folder no longer exists on disk.");
+            }
+
+            if (!OperatingSystem.IsWindows())
+            {
+                return (false, "Recycle Bin is only supported on Windows.");
+            }
+
+            var trimmed = directoryPath.TrimEnd('\\', '/');
+            var op = new ShFileOpStruct
+            {
+                wFunc = FoDelete,
+                pFrom = trimmed + "\0\0",
+                fFlags = FofAllowUndo | FofNoConfirmation | FofSilent | FofNoErrorUi
+            };
+
+            var res = SHFileOperationW(ref op);
+            if (res == 0 && !op.fAnyOperationsAborted)
+            {
+                return (true, null);
+            }
+
+            return (false, $"Windows Shell could not move folder to Recycle Bin (code 0x{res:X}). Ensure no files inside it are open in another app.");
+        }, ct);
+    }
+
+    public Task<(string? NewPath, string? Error)> CreateSubdirectoryAsync(string parentDirectoryPath, string newFolderName, CancellationToken ct = default)
+    {
+        return Task.Run<(string? NewPath, string? Error)>(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(parentDirectoryPath) || !Directory.Exists(parentDirectoryPath))
+                return (null, "Parent folder does not exist.");
+
+            var cleanName = newFolderName?.Trim() ?? string.Empty;
+            if (!IsValidFolderName(cleanName, out var validationError))
+                return (null, validationError);
+
+            var target = Path.Combine(parentDirectoryPath, cleanName);
+            if (Directory.Exists(target) || File.Exists(target))
+                return (null, $"A folder or file named '{cleanName}' already exists.");
+
+            try
+            {
+                Directory.CreateDirectory(target);
+                return (target, null);
+            }
+            catch (Exception ex)
+            {
+                return (null, ex.Message);
+            }
+        }, ct);
+    }
+
+    public Task<(string? NewPath, string? Error)> RenameDirectoryAsync(string directoryPath, string newName, CancellationToken ct = default)
+    {
+        return Task.Run<(string? NewPath, string? Error)>(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
+                return (null, "Folder no longer exists on disk.");
+
+            var cleanName = newName?.Trim() ?? string.Empty;
+            if (!IsValidFolderName(cleanName, out var validationError))
+                return (null, validationError);
+
+            var normalizedSrc = Path.GetFullPath(directoryPath).TrimEnd('\\', '/');
+            var parentDir = Path.GetDirectoryName(normalizedSrc);
+            if (string.IsNullOrEmpty(parentDir))
+                return (null, "Cannot rename a drive root folder.");
+
+            var destPath = Path.Combine(parentDir, cleanName);
+            var isCaseOnlyChange = string.Equals(normalizedSrc, destPath, StringComparison.OrdinalIgnoreCase);
+
+            if (!isCaseOnlyChange && (Directory.Exists(destPath) || File.Exists(destPath)))
+                return (null, $"A folder or file named '{cleanName}' already exists.");
+
+            try
+            {
+                if (isCaseOnlyChange)
+                {
+                    if (string.Equals(normalizedSrc, destPath, StringComparison.Ordinal))
+                        return (destPath, null);
+
+                    var tempPath = Path.Combine(parentDir, $".winpic_rename_{Guid.NewGuid():N}");
+                    Directory.Move(normalizedSrc, tempPath);
+                    Directory.Move(tempPath, destPath);
+                }
+                else
+                {
+                    Directory.Move(normalizedSrc, destPath);
+                }
+
+                return (destPath, null);
+            }
+            catch (Exception ex)
+            {
+                return (null, $"Could not rename folder: {ex.Message}");
+            }
+        }, ct);
+    }
+
+    public Task<(string? NewPath, string? Error)> MoveDirectoryAsync(string sourceDirectoryPath, string destinationParentPath, CancellationToken ct = default)
+    {
+        return Task.Run<(string? NewPath, string? Error)>(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(sourceDirectoryPath) || !Directory.Exists(sourceDirectoryPath))
+                return (null, "Source folder no longer exists.");
+            if (string.IsNullOrWhiteSpace(destinationParentPath) || !Directory.Exists(destinationParentPath))
+                return (null, "Destination folder does not exist.");
+
+            var srcFull = Path.GetFullPath(sourceDirectoryPath).TrimEnd('\\', '/');
+            var dstParentFull = Path.GetFullPath(destinationParentPath).TrimEnd('\\', '/');
+
+            if (IsSameOrSubPath(srcFull, dstParentFull))
+                return (null, "Cannot move a folder into itself or one of its own subfolders.");
+
+            var folderName = Path.GetFileName(srcFull);
+            if (string.IsNullOrEmpty(folderName))
+                return (null, "Cannot move a drive root folder.");
+
+            var targetPath = Path.Combine(dstParentFull, folderName);
+            if (string.Equals(srcFull, targetPath, StringComparison.OrdinalIgnoreCase))
+                return (null, "The folder is already in this location.");
+            if (Directory.Exists(targetPath) || File.Exists(targetPath))
+                return (null, $"A folder named '{folderName}' already exists in '{Path.GetFileName(dstParentFull)}'.");
+
+            try
+            {
+                Directory.Move(srcFull, targetPath);
+                return (targetPath, null);
+            }
+            catch (IOException)
+            {
+                // Cross-volume move fallback: copy then delete source
+                try
+                {
+                    CopyDirectoryRecursive(srcFull, targetPath, ct);
+                    Directory.Delete(srcFull, recursive: true);
+                    return (targetPath, null);
+                }
+                catch (Exception ex)
+                {
+                    return (null, $"Could not move folder across drives: {ex.Message}");
+                }
+            }
+            catch (Exception ex)
+            {
+                return (null, $"Could not move folder: {ex.Message}");
+            }
+        }, ct);
+    }
+
+    public Task<(string? NewPath, string? Error)> CopyDirectoryAsync(string sourceDirectoryPath, string destinationParentPath, CancellationToken ct = default)
+    {
+        return Task.Run<(string? NewPath, string? Error)>(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(sourceDirectoryPath) || !Directory.Exists(sourceDirectoryPath))
+                return (null, "Source folder no longer exists.");
+            if (string.IsNullOrWhiteSpace(destinationParentPath) || !Directory.Exists(destinationParentPath))
+                return (null, "Destination folder does not exist.");
+
+            var srcFull = Path.GetFullPath(sourceDirectoryPath).TrimEnd('\\', '/');
+            var dstParentFull = Path.GetFullPath(destinationParentPath).TrimEnd('\\', '/');
+
+            if (IsSameOrSubPath(srcFull, dstParentFull))
+                return (null, "Cannot copy a folder into itself or one of its own subfolders.");
+
+            var folderName = Path.GetFileName(srcFull);
+            if (string.IsNullOrEmpty(folderName))
+                return (null, "Cannot copy a drive root folder.");
+
+            var targetPath = Path.Combine(dstParentFull, folderName);
+            if (Directory.Exists(targetPath) || File.Exists(targetPath))
+            {
+                var candidate = Path.Combine(dstParentFull, $"{folderName} - Copy");
+                var counter = 2;
+                while (Directory.Exists(candidate) || File.Exists(candidate))
+                {
+                    candidate = Path.Combine(dstParentFull, $"{folderName} - Copy ({counter++})");
+                }
+                targetPath = candidate;
+            }
+
+            try
+            {
+                CopyDirectoryRecursive(srcFull, targetPath, ct);
+                return (targetPath, null);
+            }
+            catch (Exception ex)
+            {
+                return (null, $"Could not copy folder: {ex.Message}");
+            }
+        }, ct);
+    }
+
+    private static void CopyDirectoryRecursive(string sourceDir, string destinationDir, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(destinationDir);
+
+        foreach (var file in Directory.EnumerateFiles(sourceDir))
+        {
+            ct.ThrowIfCancellationRequested();
+            var destFile = Path.Combine(destinationDir, Path.GetFileName(file));
+            File.Copy(file, destFile, overwrite: false);
+        }
+
+        foreach (var subDir in Directory.EnumerateDirectories(sourceDir))
+        {
+            ct.ThrowIfCancellationRequested();
+            var destSub = Path.Combine(destinationDir, Path.GetFileName(subDir));
+            CopyDirectoryRecursive(subDir, destSub, ct);
+        }
+    }
+
+    private static bool IsSameOrSubPath(string rootPath, string candidatePath)
+    {
+        if (string.Equals(rootPath, candidatePath, StringComparison.OrdinalIgnoreCase))
+            return true;
+        var prefix = rootPath.EndsWith('\\') ? rootPath : rootPath + "\\";
+        return candidatePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsValidFolderName(string name, out string? error)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            error = "Folder name cannot be empty.";
+            return false;
+        }
+        if (name is "." or ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            error = "Folder name contains invalid characters.";
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
     public async Task<(string? NewFilePath, string? Error)> DuplicateFileAsync(string sourcePath, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))

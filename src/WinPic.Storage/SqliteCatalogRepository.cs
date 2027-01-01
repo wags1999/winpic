@@ -128,6 +128,12 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                     CentroidEmbedding BLOB NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS EditRecipes (
+                    MediaId INTEGER PRIMARY KEY REFERENCES MediaItems(MediaId) ON DELETE CASCADE,
+                    RecipeJson TEXT NOT NULL,
+                    UpdatedUtcTicks INTEGER NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_Folders_Parent ON Folders(ParentFolderId);
                 CREATE INDEX IF NOT EXISTS IX_Media_DateTaken ON MediaItems(DateTakenUtcTicks DESC, MediaId);
                 CREATE INDEX IF NOT EXISTS IX_Media_Folder_Date ON MediaItems(FolderId, DateTakenUtcTicks DESC);
@@ -251,6 +257,115 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
         }
     }
 
+    public async Task RenameOrMoveFolderPathAsync(
+        int folderId,
+        string newFullPath,
+        int? newParentFolderId = null,
+        CancellationToken ct = default)
+    {
+        var normalizedNew = NormalizePath(newFullPath);
+        var newName = GetFolderDisplayName(normalizedNew);
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var getCmd = conn.CreateCommand();
+            getCmd.Transaction = tx;
+            getCmd.CommandText = "SELECT Path FROM Folders WHERE FolderId = @id;";
+            getCmd.Parameters.AddWithValue("@id", folderId);
+            var oldPath = (string?)await getCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(oldPath))
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return;
+            }
+
+            var oldNorm = NormalizePath(oldPath);
+            var oldPrefix = oldNorm.EndsWith('\\') ? oldNorm : oldNorm + "\\";
+            var newPrefix = normalizedNew.EndsWith('\\') ? normalizedNew : normalizedNew + "\\";
+
+            var descendants = new List<(int Id, string Path)>();
+            await using (var descCmd = conn.CreateCommand())
+            {
+                descCmd.Transaction = tx;
+                descCmd.CommandText = "SELECT FolderId, Path FROM Folders WHERE Path LIKE @prefix;";
+                descCmd.Parameters.AddWithValue("@prefix", oldPrefix + "%");
+                await using var r = await descCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    descendants.Add((r.GetInt32(0), r.GetString(1)));
+                }
+            }
+
+            await using (var updSelf = conn.CreateCommand())
+            {
+                updSelf.Transaction = tx;
+                if (newParentFolderId.HasValue)
+                {
+                    updSelf.CommandText = "UPDATE Folders SET Path = @path, Name = @name, ParentFolderId = @parentId WHERE FolderId = @id;";
+                    updSelf.Parameters.AddWithValue("@parentId", newParentFolderId.Value);
+                }
+                else
+                {
+                    updSelf.CommandText = "UPDATE Folders SET Path = @path, Name = @name WHERE FolderId = @id;";
+                }
+                updSelf.Parameters.AddWithValue("@path", normalizedNew);
+                updSelf.Parameters.AddWithValue("@name", newName);
+                updSelf.Parameters.AddWithValue("@id", folderId);
+                await updSelf.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            if (descendants.Count > 0)
+            {
+                await using var updDesc = conn.CreateCommand();
+                updDesc.Transaction = tx;
+                updDesc.CommandText = "UPDATE Folders SET Path = @path WHERE FolderId = @id;";
+                var pPath = updDesc.Parameters.Add("@path", SqliteType.Text);
+                var pId = updDesc.Parameters.Add("@id", SqliteType.Integer);
+
+                foreach (var (descId, descPath) in descendants)
+                {
+                    var suffix = descPath.Length >= oldPrefix.Length ? descPath[oldPrefix.Length..] : string.Empty;
+                    pPath.Value = newPrefix + suffix;
+                    pId.Value = descId;
+                    await updDesc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+
+            var affectedMediaIds = new List<int>();
+            await using (var mediaCmd = conn.CreateCommand())
+            {
+                mediaCmd.Transaction = tx;
+                mediaCmd.CommandText = """
+                    SELECT m.MediaId FROM MediaItems m
+                    JOIN Folders f ON f.FolderId = m.FolderId
+                    WHERE f.FolderId = @id OR f.Path LIKE @newPrefix;
+                    """;
+                mediaCmd.Parameters.AddWithValue("@id", folderId);
+                mediaCmd.Parameters.AddWithValue("@newPrefix", newPrefix + "%");
+                await using var r = await mediaCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    affectedMediaIds.Add(r.GetInt32(0));
+                }
+            }
+
+            foreach (var mid in affectedMediaIds)
+            {
+                await RefreshFtsRowInternalAsync(conn, tx, mid, ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
     public async Task<int> GetOrCreateFolderIdAsync(string folderPath, int? parentFolderId, bool isWatchedRoot, CancellationToken ct = default)
     {
         var normalized = NormalizePath(folderPath);
@@ -304,14 +419,14 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
             SELECT f.FolderId, f.Path, f.Name, f.ParentFolderId, f.IsWatchedRoot, f.LastScannedUtcTicks,
                    (SELECT COUNT(*) FROM MediaItems m WHERE m.FolderId = f.FolderId) AS ItemCount
             FROM Folders f
-            ORDER BY f.IsWatchedRoot DESC, f.Path ASC;
+            ORDER BY f.Path ASC;
             """;
 
-        var list = new List<FolderNode>();
+        var raw = new List<FolderNode>();
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
-            list.Add(new FolderNode
+            raw.Add(new FolderNode
             {
                 FolderId = reader.GetInt32(0),
                 Path = reader.GetString(1),
@@ -322,7 +437,117 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                 ItemCount = reader.GetInt32(6)
             });
         }
-        return list;
+
+        return BuildHierarchicalFolderList(raw);
+    }
+
+    private static List<FolderNode> BuildHierarchicalFolderList(List<FolderNode> raw)
+    {
+        if (raw.Count == 0) return raw;
+
+        var byId = new Dictionary<int, FolderNode>(raw.Count);
+        var byPath = new Dictionary<string, FolderNode>(raw.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var f in raw)
+        {
+            byId[f.FolderId] = f;
+            var normPath = NormalizePath(f.Path);
+            byPath[normPath] = f;
+        }
+
+        var childrenByParent = new Dictionary<int, List<FolderNode>>();
+        var roots = new List<FolderNode>();
+
+        foreach (var f in raw)
+        {
+            FolderNode? parent = null;
+            if (f.ParentFolderId.HasValue &&
+                f.ParentFolderId.Value != f.FolderId &&
+                byId.TryGetValue(f.ParentFolderId.Value, out var explicitParent))
+            {
+                parent = explicitParent;
+            }
+            else
+            {
+                // Fallback: infer nearest ancestor folder from path so sub-folders always indent under their parent
+                var probe = NormalizePath(f.Path);
+                while (!string.IsNullOrEmpty(probe))
+                {
+                    var parentDir = Path.GetDirectoryName(probe);
+                    if (string.IsNullOrEmpty(parentDir) || string.Equals(parentDir, probe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+                    var normParent = NormalizePath(parentDir);
+                    if (byPath.TryGetValue(normParent, out var ancestor) && ancestor.FolderId != f.FolderId)
+                    {
+                        parent = ancestor;
+                        break;
+                    }
+                    probe = normParent;
+                }
+            }
+
+            if (parent is not null)
+            {
+                if (!childrenByParent.TryGetValue(parent.FolderId, out var kids))
+                {
+                    kids = new List<FolderNode>();
+                    childrenByParent[parent.FolderId] = kids;
+                }
+                kids.Add(f);
+            }
+            else
+            {
+                roots.Add(f);
+            }
+        }
+
+        static int CompareFolders(FolderNode a, FolderNode b)
+        {
+            var cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path);
+        }
+
+        roots.Sort(CompareFolders);
+        foreach (var kids in childrenByParent.Values)
+        {
+            kids.Sort(CompareFolders);
+        }
+
+        var ordered = new List<FolderNode>(raw.Count);
+        var visited = new HashSet<int>();
+
+        void Walk(FolderNode node, int depth)
+        {
+            if (!visited.Add(node.FolderId)) return;
+            node.Depth = depth;
+            var hasKids = childrenByParent.TryGetValue(node.FolderId, out var kids) && kids.Count > 0;
+            node.HasChildren = hasKids;
+            ordered.Add(node);
+            if (hasKids && kids is not null)
+            {
+                foreach (var child in kids)
+                {
+                    Walk(child, depth + 1);
+                }
+            }
+        }
+
+        foreach (var root in roots)
+        {
+            Walk(root, 0);
+        }
+
+        // Safety net for any cyclical/orphaned nodes
+        foreach (var f in raw)
+        {
+            if (!visited.Contains(f.FolderId))
+            {
+                Walk(f, 0);
+            }
+        }
+
+        return ordered;
     }
 
     public async Task UpdateFolderScanTimeAsync(int folderId, long utcTicks, CancellationToken ct = default)
@@ -2004,6 +2229,77 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM CalendarEvents;";
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
+    }
+
+    public async Task<PhotoEditRecipe?> GetEditRecipeAsync(int mediaId, CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT RecipeJson FROM EditRecipes WHERE MediaId = @id;";
+        cmd.Parameters.AddWithValue("@id", mediaId);
+        var json = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        return PhotoEditRecipe.FromJson(json);
+    }
+
+    public async Task SaveEditRecipeAsync(int mediaId, PhotoEditRecipe? recipe, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            if (recipe is null || recipe.IsIdentity)
+            {
+                await using (var del = conn.CreateCommand())
+                {
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM EditRecipes WHERE MediaId = @id;";
+                    del.Parameters.AddWithValue("@id", mediaId);
+                    await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+
+                await using (var upd = conn.CreateCommand())
+                {
+                    upd.Transaction = tx;
+                    upd.CommandText = "UPDATE MediaItems SET HasEdits = 0 WHERE MediaId = @id;";
+                    upd.Parameters.AddWithValue("@id", mediaId);
+                    await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                await using (var ups = conn.CreateCommand())
+                {
+                    ups.Transaction = tx;
+                    ups.CommandText = """
+                        INSERT INTO EditRecipes (MediaId, RecipeJson, UpdatedUtcTicks)
+                        VALUES (@id, @json, @ts)
+                        ON CONFLICT(MediaId) DO UPDATE SET
+                            RecipeJson = excluded.RecipeJson,
+                            UpdatedUtcTicks = excluded.UpdatedUtcTicks;
+                        """;
+                    ups.Parameters.AddWithValue("@id", mediaId);
+                    ups.Parameters.AddWithValue("@json", recipe.ToJson());
+                    ups.Parameters.AddWithValue("@ts", DateTime.UtcNow.Ticks);
+                    await ups.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+
+                await using (var upd = conn.CreateCommand())
+                {
+                    upd.Transaction = tx;
+                    upd.CommandText = "UPDATE MediaItems SET HasEdits = 1 WHERE MediaId = @id;";
+                    upd.Parameters.AddWithValue("@id", mediaId);
+                    await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
     }
 
     public async Task<IReadOnlyList<NearbyMediaSummary>> QueryNearbyTaggedMediaAsync(

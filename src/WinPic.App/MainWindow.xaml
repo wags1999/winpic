@@ -77,6 +77,22 @@
                 <DropDownButton Content="Organize">
                     <DropDownButton.Flyout>
                         <MenuFlyout>
+                            <MenuFlyoutItem Text="Edit Photo... (E)" Click="OnEditPhotoClicked">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE70F;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="Batch Export / Resize..." Click="OnBatchExportClicked">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEDE1;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="Copy Photo Edits" Click="OnCopyEditsClicked">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C8;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="Paste Edits to Selected" Click="OnPasteEditsClicked">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE77F;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="Trim Selected Video..." Click="OnVideoTrimClicked">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C6;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutSeparator />
                             <MenuFlyoutItem Text="Batch Rename Selected..." Click="OnBatchRenameClicked">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8AC;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
@@ -308,7 +324,27 @@
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <TextBlock Grid.Row="0" Text="FOLDERS" FontSize="11" FontWeight="SemiBold" Opacity="0.6" Margin="8,0,0,6" />
+                <Grid Grid.Row="0" Margin="8,0,2,6">
+                    <TextBlock Text="FOLDERS" FontSize="11" FontWeight="SemiBold" Opacity="0.6" VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" Spacing="2" HorizontalAlignment="Right">
+                        <Button
+                            Click="OnExpandAllFoldersClicked"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="4,2"
+                            ToolTipService.ToolTip="Expand all folders">
+                            <FontIcon Glyph="&#xE70D;" FontSize="10" Opacity="0.7" />
+                        </Button>
+                        <Button
+                            Click="OnCollapseAllFoldersClicked"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="4,2"
+                            ToolTipService.ToolTip="Collapse all folders">
+                            <FontIcon Glyph="&#xE76C;" FontSize="10" Opacity="0.7" />
+                        </Button>
+                    </StackPanel>
+                </Grid>
 
                 <Button
                     Grid.Row="1"
@@ -329,18 +365,46 @@
                     Grid.Row="2"
                     SelectionMode="Single"
                     ItemClick="OnFolderItemClicked"
-                    IsItemClickEnabled="True">
+                    IsItemClickEnabled="True"
+                    RightTapped="OnFolderListRightTapped"
+                    DoubleTapped="OnFolderListDoubleTapped">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="MinHeight" Value="32" />
+                            <Setter Property="Padding" Value="4,0,8,0" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
                     <ListView.ItemTemplate>
                         <DataTemplate>
-                            <Grid Padding="2,4">
+                            <Grid Padding="0,3" ToolTipService.ToolTip="{Binding Path}">
                                 <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <FontIcon Glyph="&#xE8B7;" FontSize="13" Margin="0,0,8,0" />
-                                <TextBlock Grid.Column="1" Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
-                                <TextBlock Grid.Column="2" Text="{Binding ItemCount}" FontSize="11" Opacity="0.6" Margin="6,0,0,0" />
+                                <Border Grid.Column="0" Width="{Binding IndentPixels}" />
+                                <Button
+                                    Grid.Column="1"
+                                    Width="20"
+                                    Height="22"
+                                    Padding="0"
+                                    MinWidth="0"
+                                    MinHeight="0"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    VerticalAlignment="Center"
+                                    Opacity="{Binding ChevronOpacity}"
+                                    IsHitTestVisible="{Binding HasChildren}"
+                                    Tag="{Binding FolderId}"
+                                    Click="OnFolderChevronClicked">
+                                    <FontIcon Glyph="{Binding ExpandGlyph}" FontSize="10" />
+                                </Button>
+                                <FontIcon Grid.Column="2" Glyph="&#xE8B7;" FontSize="13" Margin="2,0,7,0" VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="3" Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="4" Text="{Binding ItemCount}" FontSize="11" Opacity="0.6" Margin="6,0,0,0" VerticalAlignment="Center" />
                             </Grid>
                         </DataTemplate>
                     </ListView.ItemTemplate>
@@ -455,6 +519,21 @@
                         </StackPanel>
 
                         <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                            <Button
+                                x:Name="EditPhotoViewerBtn"
+                                Style="{ThemeResource AccentButtonStyle}"
+                                Click="OnEditPhotoClicked"
+                                ToolTipService.ToolTip="Open Non-Destructive Photo Editor (E)">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE70F;" FontSize="12" />
+                                    <TextBlock Text="Edit Photo (E)" />
+                                </StackPanel>
+                            </Button>
+                            <Button
+                                x:Name="ExportViewerBtn"
+                                Content="Export..."
+                                Click="OnBatchExportClicked"
+                                ToolTipService.ToolTip="Export resized or converted copy" />
                             <Button x:Name="ZoomOutBtn" Content="-" Click="OnViewerZoomOutClicked" ToolTipService.ToolTip="Zoom Out" />
                             <Button x:Name="ZoomFitBtn" Content="Fit" Click="OnViewerZoomFitClicked" ToolTipService.ToolTip="Fit to Window" />
                             <Button x:Name="Zoom100Btn" Content="100%" Click="OnViewerZoom100Clicked" ToolTipService.ToolTip="Actual Size" />
@@ -522,7 +601,7 @@
                         </Button>
                     </Grid>
 
-                    <!-- Video Frame-Stepping Bar -->
+                    <!-- Video Frame-Stepping & Utilities Bar -->
                     <StackPanel
                         x:Name="VideoToolsBar"
                         Grid.Row="2"
@@ -534,6 +613,18 @@
                         Background="#CC000000">
                         <Button Content="◀ Frame (,)" Click="OnVideoStepBackClicked" />
                         <Button Content="Frame (.) ▶" Click="OnVideoStepForwardClicked" />
+                        <Button Click="OnVideoCaptureFrameClicked" ToolTipService.ToolTip="Save current video frame as a JPEG photo">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE722;" FontSize="12" />
+                                <TextBlock Text="Capture Frame" />
+                            </StackPanel>
+                        </Button>
+                        <Button Click="OnVideoTrimClicked" ToolTipService.ToolTip="Trim video clip (Lossless or Frame-Accurate)">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE8C6;" FontSize="12" />
+                                <TextBlock Text="Trim Video..." />
+                            </StackPanel>
+                        </Button>
                         <TextBlock x:Name="VideoTechBadge" Foreground="#CCCCCC" FontSize="12" VerticalAlignment="Center" Margin="8,0,0,0" />
                     </StackPanel>
                 </Grid>
@@ -675,5 +766,14 @@
             Grid.RowSpan="5"
             Visibility="Collapsed"
             ExitRequested="OnSlideshowExitRequested" />
+
+        <!-- Non-Destructive Photo Editor Overlay (starts below AppTitleBar so window caption buttons never overlap editor controls) -->
+        <controls:PhotoEditorOverlay
+            x:Name="PhotoEditorHost"
+            Grid.Row="1"
+            Grid.RowSpan="4"
+            Visibility="Collapsed"
+            Closed="OnPhotoEditorClosed"
+            ExportRequested="OnPhotoEditorExportRequested" />
     </Grid>
 </Window>

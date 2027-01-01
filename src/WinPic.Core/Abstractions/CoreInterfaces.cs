@@ -9,6 +9,7 @@ public interface ICatalogRepository
     // Folders
     Task<FolderNode> AddOrUpdateWatchedFolderAsync(string path, CancellationToken ct = default);
     Task RemoveWatchedFolderAsync(int folderId, CancellationToken ct = default);
+    Task RenameOrMoveFolderPathAsync(int folderId, string newFullPath, int? newParentFolderId = null, CancellationToken ct = default);
     Task<int> GetOrCreateFolderIdAsync(string folderPath, int? parentFolderId, bool isWatchedRoot, CancellationToken ct = default);
     Task<IReadOnlyList<FolderNode>> GetFoldersAsync(CancellationToken ct = default);
     Task UpdateFolderScanTimeAsync(int folderId, long utcTicks, CancellationToken ct = default);
@@ -69,6 +70,10 @@ public interface ICatalogRepository
     Task<IReadOnlyList<(string TagName, int CoOccurrenceCount)>> QueryCoOccurringTagsAsync(IReadOnlyList<string> seedTags, int limit = 8, CancellationToken ct = default);
     Task<IReadOnlyList<PersonEmbeddingRecord>> GetPeopleEmbeddingsAsync(CancellationToken ct = default);
     Task UpsertPersonEmbeddingAsync(string displayName, float[] centroidEmbedding, CancellationToken ct = default);
+
+    // Phase 3: Non-Destructive Edit Recipes
+    Task<PhotoEditRecipe?> GetEditRecipeAsync(int mediaId, CancellationToken ct = default);
+    Task SaveEditRecipeAsync(int mediaId, PhotoEditRecipe? recipe, CancellationToken ct = default);
 }
 
 public interface IImportSuggestionService
@@ -142,11 +147,35 @@ public interface IVideoProcessor
         => Task.FromResult<(bool, string?)>((false, "FFmpeg is required for video conversion."));
     Task<(bool Success, string? Error)> ExtractStillFrameJpegAsync(string inputPath, string outputPath, double? positionSeconds = null, CancellationToken ct = default)
         => Task.FromResult<(bool, string?)>((false, "Video frame extraction unavailable."));
+    Task<(bool Success, string? Error)> TrimVideoAsync(string inputPath, string outputPath, double startSeconds, double endSeconds, bool losslessStreamCopy = true, CancellationToken ct = default)
+        => Task.FromResult<(bool, string?)>((false, "FFmpeg is required for video trimming."));
+}
+
+public interface IPhotoEditService
+{
+    (DecodedImageBuffer Rendered, HistogramData Histogram) Render(DecodedImageBuffer source, PhotoEditRecipe recipe, CancellationToken ct = default);
+    PhotoEditRecipe ComputeAutoAdjust(DecodedImageBuffer source, PhotoEditRecipe current);
+    byte[]? EncodePreviewThumbnail(DecodedImageBuffer rendered, int maxEdgePx = 320, int quality = 82);
+    bool HasOriginalBackup(string filePath);
+    string? GetOriginalBackupPath(string filePath);
+    Task<(bool Success, string? Error)> SaveOverOriginalAsync(string filePath, MediaType mediaType, PhotoEditRecipe recipe, CancellationToken ct = default);
+    Task<(bool Success, string? Error)> RevertOriginalBackupAsync(string filePath, CancellationToken ct = default);
+    Task<(string? OutputPath, string? Error)> ExportEditedPhotoAsync(
+        string sourcePath,
+        MediaType mediaType,
+        PhotoEditRecipe? recipe,
+        BatchExportOptions options,
+        CancellationToken ct = default);
 }
 
 public interface IMediaFileOperationsService
 {
     Task<(bool Success, string? Error)> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default);
+    Task<(bool Success, string? Error)> MoveDirectoryToRecycleBinAsync(string directoryPath, CancellationToken ct = default);
+    Task<(string? NewPath, string? Error)> CreateSubdirectoryAsync(string parentDirectoryPath, string newFolderName, CancellationToken ct = default);
+    Task<(string? NewPath, string? Error)> RenameDirectoryAsync(string directoryPath, string newName, CancellationToken ct = default);
+    Task<(string? NewPath, string? Error)> MoveDirectoryAsync(string sourceDirectoryPath, string destinationParentPath, CancellationToken ct = default);
+    Task<(string? NewPath, string? Error)> CopyDirectoryAsync(string sourceDirectoryPath, string destinationParentPath, CancellationToken ct = default);
     Task<(string? NewFilePath, string? Error)> DuplicateFileAsync(string sourcePath, CancellationToken ct = default);
     Task<(string? NewFilePath, string? Error)> ConvertFileAsync(
         string sourcePath,
