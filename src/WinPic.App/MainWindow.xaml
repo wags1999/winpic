@@ -24,7 +24,7 @@
             </Grid.ColumnDefinitions>
 
             <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <FontIcon Glyph="&#xE91B;" FontSize="18" Foreground="{ThemeResource SystemAccentColorLight1}" />
+                <Image x:Name="TitleBarIcon" Width="20" Height="20" Stretch="Uniform" VerticalAlignment="Center" />
                 <TextBlock Text="WinPic" FontWeight="SemiBold" FontSize="14" VerticalAlignment="Center" />
                 <TextBlock Text="Photo &amp; Video Gallery" FontSize="12" Opacity="0.65" VerticalAlignment="Center" Margin="4,0,0,0" />
             </StackPanel>
@@ -72,6 +72,37 @@
                         <FontIcon Glyph="&#xE786;" FontSize="13" />
                         <TextBlock Text="Slideshow" />
                     </StackPanel>
+                </Button>
+
+                <Button Click="OnPeopleHubClicked" ToolTipService.ToolTip="People Hub — Face Recognition &amp; Tagging">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE716;" FontSize="13" />
+                        <TextBlock Text="People" />
+                    </StackPanel>
+                </Button>
+
+                <DropDownButton Content="Create" ToolTipService.ToolTip="Create Auto Collage, Panorama, or Photo Fuse">
+                    <DropDownButton.Flyout>
+                        <MenuFlyout>
+                            <MenuFlyoutItem Text="Auto Collage..." Click="OnCreateCollageClicked">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8A9;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="Stitch Panorama..." Click="OnCreatePanoramaClicked">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE7EE;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="Photo Fuse (Swap Best Faces)..." Click="OnCreatePhotoFuseClicked">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE77B;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                        </MenuFlyout>
+                    </DropDownButton.Flyout>
+                </DropDownButton>
+
+                <Button Click="OnPrintStudioClicked" ToolTipService.ToolTip="Print Studio &amp; Contact Sheets (Ctrl+P)">
+                    <FontIcon Glyph="&#xE749;" FontSize="13" />
+                </Button>
+
+                <Button Click="OnShareSelectedClicked" ToolTipService.ToolTip="Share via Windows Share">
+                    <FontIcon Glyph="&#xE72D;" FontSize="13" />
                 </Button>
 
                 <DropDownButton Content="Organize">
@@ -456,6 +487,8 @@
                 <ScrollViewer
                     x:Name="GalleryScrollViewer"
                     Visibility="Collapsed"
+                    IsTabStop="True"
+                    UseSystemFocusVisuals="False"
                     Padding="14,10"
                     Background="Transparent"
                     RightTapped="OnGalleryRightTapped"
@@ -519,6 +552,21 @@
                         </StackPanel>
 
                         <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                            <ToggleButton
+                                x:Name="ViewerFacesToggle"
+                                Click="OnViewerFacesToggled"
+                                ToolTipService.ToolTip="Show / Tag People Faces on this photo">
+                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                    <FontIcon Glyph="&#xE77B;" FontSize="12" />
+                                    <TextBlock Text="Faces" />
+                                </StackPanel>
+                            </ToggleButton>
+                            <Button
+                                x:Name="ViewerAddFaceBtn"
+                                Content="+ Tag Face"
+                                Visibility="Collapsed"
+                                Click="OnViewerAddManualFaceClicked"
+                                ToolTipService.ToolTip="Add a manual face tag box on this photo" />
                             <Button
                                 x:Name="EditPhotoViewerBtn"
                                 Style="{ThemeResource AccentButtonStyle}"
@@ -534,6 +582,18 @@
                                 Content="Export..."
                                 Click="OnBatchExportClicked"
                                 ToolTipService.ToolTip="Export resized or converted copy" />
+                            <Button
+                                x:Name="PrintViewerBtn"
+                                Click="OnPrintStudioClicked"
+                                ToolTipService.ToolTip="Print Studio (Ctrl+P)">
+                                <FontIcon Glyph="&#xE749;" FontSize="13" />
+                            </Button>
+                            <Button
+                                x:Name="ShareViewerBtn"
+                                Click="OnShareSelectedClicked"
+                                ToolTipService.ToolTip="Share via Windows Share">
+                                <FontIcon Glyph="&#xE72D;" FontSize="13" />
+                            </Button>
                             <Button x:Name="ZoomOutBtn" Content="-" Click="OnViewerZoomOutClicked" ToolTipService.ToolTip="Zoom Out" />
                             <Button x:Name="ZoomFitBtn" Content="Fit" Click="OnViewerZoomFitClicked" ToolTipService.ToolTip="Fit to Window" />
                             <Button x:Name="Zoom100Btn" Content="100%" Click="OnViewerZoom100Clicked" ToolTipService.ToolTip="Actual Size" />
@@ -560,7 +620,11 @@
                                     x:Name="ViewerPhotoImage"
                                     Stretch="Uniform"
                                     HorizontalAlignment="Center"
-                                    VerticalAlignment="Center" />
+                                    VerticalAlignment="Center"
+                                    SizeChanged="OnViewerPhotoImageSizeChanged" />
+                                <Canvas
+                                    x:Name="ViewerFaceOverlayCanvas"
+                                    Visibility="Collapsed" />
                             </Grid>
                         </ScrollViewer>
 
@@ -775,5 +839,13 @@
             Visibility="Collapsed"
             Closed="OnPhotoEditorClosed"
             ExportRequested="OnPhotoEditorExportRequested" />
+
+        <!-- Full-Window Resizable People Hub Overlay (matches gallery workspace size & resizes dynamically with MainWindow) -->
+        <Grid
+            x:Name="PeopleHubHost"
+            Grid.Row="1"
+            Grid.RowSpan="4"
+            Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
+            Visibility="Collapsed" />
     </Grid>
 </Window>

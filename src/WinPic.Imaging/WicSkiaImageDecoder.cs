@@ -36,7 +36,15 @@ public sealed class WicSkiaImageDecoder : IImageDecoder
             return null;
         }
 
-        // Fast path 0: Grab Windows Explorer's already-cached Shell thumbnail if present (< 1 ms, zero full decode!)
+        // Fast path 0: Sub-sampled SkiaSharp (libjpeg-turbo DCT 1/2, 1/4, 1/8) for standard formats.
+        // Always decodes the real image (2-4ms) instead of trusting Windows Explorer's shell cache,
+        // which often caches upscaled 160x120 EXIF thumbnails for older digital camera JPEGs (e.g. 2005 Kodak DCP_*.jpg)!
+        if (mediaType != MediaType.RawPhoto && TryDecodeWithSkiaToWebp(filePath, maxEdgePx, out var skiaWebp))
+        {
+            return skiaWebp;
+        }
+
+        // Fast path 1: For HEIC / AVIF / RAW / TIFF, grab Windows Explorer's already-cached Shell thumbnail if high enough resolution
         if (maxEdgePx <= 360)
         {
             var shellCached = await TryGetWindowsCachedThumbnailJpegAsync(filePath, maxEdgePx, ct).ConfigureAwait(false);
@@ -46,13 +54,7 @@ public sealed class WicSkiaImageDecoder : IImageDecoder
             }
         }
 
-        // Fast path 1: Sub-sampled SkiaSharp decode for standard formats
-        if (mediaType != MediaType.RawPhoto && TryDecodeWithSkiaToWebp(filePath, maxEdgePx, out var skiaWebp))
-        {
-            return skiaWebp;
-        }
-
-        // WIC path: handles HEIC, AVIF, Camera RAW (with embedded EXIF/RAW thumbnail), TIFF, etc.
+        // WIC path: handles HEIC, AVIF, Camera RAW, TIFF, etc.
         return await DecodeWithWicToWebpAsync(filePath, maxEdgePx, preferEmbeddedThumb: true, ct).ConfigureAwait(false);
     }
 
@@ -71,10 +73,28 @@ public sealed class WicSkiaImageDecoder : IImageDecoder
                 return null;
             }
 
+            // Reject tiny cached Windows Explorer / legacy 160x120 EXIF thumbnails (e.g. 2005 Kodak DCP_*.jpg)
+            // so we fall through to crisp Skia/WIC decoding of the actual photo instead of upscaling blurry pixels!
+            var minAcceptableEdge = (uint)Math.Max(220, (int)(maxEdgePx * 0.80));
+            if (Math.Max(thumb.OriginalWidth, thumb.OriginalHeight) < minAcceptableEdge)
+            {
+                return null;
+            }
+
             using var stream = thumb.AsStreamForRead();
             using var ms = new MemoryStream((int)thumb.Size);
             await stream.CopyToAsync(ms, ct).ConfigureAwait(false);
-            return ms.ToArray();
+            var bytes = ms.ToArray();
+
+            // Double-check actual encoded pixel dimensions (Windows sometimes reports requested size in OriginalWidth even when image is smaller)
+            using var checkStream = new MemoryStream(bytes, writable: false);
+            using var codec = SKCodec.Create(checkStream);
+            if (codec is null || Math.Max(codec.Info.Width, codec.Info.Height) < minAcceptableEdge)
+            {
+                return null;
+            }
+
+            return bytes;
         }
         catch
         {
@@ -354,14 +374,15 @@ public sealed class WicSkiaImageDecoder : IImageDecoder
             using var ras = fs.AsRandomAccessStream();
             var decoder = await BitmapDecoder.CreateAsync(ras).AsTask(ct).ConfigureAwait(false);
 
-            // Try fast embedded EXIF/RAW thumbnail if requested and large enough
+            // Try fast embedded EXIF/RAW thumbnail only when it is high enough resolution to stay crisp
             if (preferEmbeddedThumb && maxEdgePx <= 400)
             {
                 try
                 {
                     using var thumbStream = await decoder.GetThumbnailAsync().AsTask(ct).ConfigureAwait(false);
                     var thumbDecoder = await BitmapDecoder.CreateAsync(thumbStream).AsTask(ct).ConfigureAwait(false);
-                    if (Math.Max(thumbDecoder.OrientedPixelWidth, thumbDecoder.OrientedPixelHeight) >= Math.Min(160, maxEdgePx / 2))
+                    var minThumbEdge = Math.Max(240, (int)(maxEdgePx * 0.85));
+                    if (Math.Max(thumbDecoder.OrientedPixelWidth, thumbDecoder.OrientedPixelHeight) >= minThumbEdge)
                     {
                         return await ExtractScaledPixelsFromDecoderAsync(thumbDecoder, maxEdgePx, ct).ConfigureAwait(false);
                     }

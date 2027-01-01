@@ -19,6 +19,12 @@ public static class XmpSidecarCodec
     private static readonly XNamespace NsMp = "http://ns.microsoft.com/photo/1.0/";
     private static readonly XNamespace NsExif = "http://ns.adobe.com/exif/1.0/";
     private static readonly XNamespace NsIptcCore = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+    private static readonly XNamespace NsMp12 = "http://ns.microsoft.com/photo/1.2/";
+    private static readonly XNamespace NsMpri = "http://ns.microsoft.com/photo/1.2/t/RegionInfo#";
+    private static readonly XNamespace NsMpReg = "http://ns.microsoft.com/photo/1.2/t/Region#";
+    private static readonly XNamespace NsMwgRs = "http://www.metadataworkinggroup.com/schemas/regions/";
+    private static readonly XNamespace NsStArea = "http://ns.adobe.com/xmp/sType/Area#";
+    private static readonly XNamespace NsStDim = "http://ns.adobe.com/xap/1.0/sType/Dimensions#";
     private static readonly XNamespace NsXml = "http://www.w3.org/XML/1998/namespace";
 
     public static string GetSidecarPath(string mediaFilePath)
@@ -35,7 +41,7 @@ public static class XmpSidecarCodec
         return null;
     }
 
-    public static void WriteSidecarAtomic(MediaItem item)
+    public static void WriteSidecarAtomic(MediaItem item, IReadOnlyList<FaceRegionItem>? faceRegions = null)
     {
         var sidecarPath = GetSidecarPath(item.FilePath);
         var ratingPercent = StarsToRatingPercent(item.Rating);
@@ -47,7 +53,13 @@ public static class XmpSidecarCodec
             new XAttribute(XNamespace.Xmlns + "lr", NsLr),
             new XAttribute(XNamespace.Xmlns + "MicrosoftPhoto", NsMp),
             new XAttribute(XNamespace.Xmlns + "exif", NsExif),
-            new XAttribute(XNamespace.Xmlns + "Iptc4xmpCore", NsIptcCore));
+            new XAttribute(XNamespace.Xmlns + "Iptc4xmpCore", NsIptcCore),
+            new XAttribute(XNamespace.Xmlns + "MP", NsMp12),
+            new XAttribute(XNamespace.Xmlns + "MPRI", NsMpri),
+            new XAttribute(XNamespace.Xmlns + "MPReg", NsMpReg),
+            new XAttribute(XNamespace.Xmlns + "mwg-rs", NsMwgRs),
+            new XAttribute(XNamespace.Xmlns + "stArea", NsStArea),
+            new XAttribute(XNamespace.Xmlns + "stDim", NsStDim));
 
         if (item.Rating > 0)
         {
@@ -105,6 +117,50 @@ public static class XmpSidecarCodec
 
             desc.Add(new XElement(NsMp + "LastKeywordXMP",
                 new XElement(NsRdf + "Bag", wpgTags.Select(t => new XElement(NsRdf + "li", t)))));
+        }
+
+        // Write BOTH Windows Photo Gallery (MP:RegionInfo) and Lightroom/Modern (mwg-rs:Regions) face regions!
+        var confirmedFaces = faceRegions?
+            .Where(f => f.IsConfirmed && !string.IsNullOrWhiteSpace(f.PersonName))
+            .ToList();
+        if (confirmedFaces is { Count: > 0 })
+        {
+            desc.Add(new XElement(NsMp12 + "RegionInfo",
+                new XAttribute(NsRdf + "parseType", "Resource"),
+                new XElement(NsMpri + "Regions",
+                    new XElement(NsRdf + "Bag",
+                        confirmedFaces.Select(f =>
+                            new XElement(NsRdf + "li",
+                                new XAttribute(NsRdf + "parseType", "Resource"),
+                                new XElement(NsMpReg + "Rectangle",
+                                    string.Format(CultureInfo.InvariantCulture, "{0:F4}, {1:F4}, {2:F4}, {3:F4}", f.RectX, f.RectY, f.RectW, f.RectH)),
+                                new XElement(NsMpReg + "PersonDisplayName", f.PersonName.Trim())))))));
+
+            var mwgRegionEl = new XElement(NsMwgRs + "Regions",
+                new XAttribute(NsRdf + "parseType", "Resource"));
+            if (item.Width > 0 && item.Height > 0)
+            {
+                mwgRegionEl.Add(new XElement(NsMwgRs + "AppliedToDimensions",
+                    new XAttribute(NsRdf + "parseType", "Resource"),
+                    new XAttribute(NsStDim + "w", item.Width),
+                    new XAttribute(NsStDim + "h", item.Height),
+                    new XAttribute(NsStDim + "unit", "pixel")));
+            }
+            mwgRegionEl.Add(new XElement(NsMwgRs + "RegionList",
+                new XElement(NsRdf + "Bag",
+                    confirmedFaces.Select(f =>
+                        new XElement(NsRdf + "li",
+                            new XAttribute(NsRdf + "parseType", "Resource"),
+                            new XElement(NsMwgRs + "Name", f.PersonName.Trim()),
+                            new XElement(NsMwgRs + "Type", "Face"),
+                            new XElement(NsMwgRs + "Area",
+                                new XAttribute(NsRdf + "parseType", "Resource"),
+                                new XAttribute(NsStArea + "x", (f.RectX + f.RectW * 0.5f).ToString("F4", CultureInfo.InvariantCulture)),
+                                new XAttribute(NsStArea + "y", (f.RectY + f.RectH * 0.5f).ToString("F4", CultureInfo.InvariantCulture)),
+                                new XAttribute(NsStArea + "w", f.RectW.ToString("F4", CultureInfo.InvariantCulture)),
+                                new XAttribute(NsStArea + "h", f.RectH.ToString("F4", CultureInfo.InvariantCulture)),
+                                new XAttribute(NsStArea + "unit", "normalized")))))));
+            desc.Add(mwgRegionEl);
         }
 
         var doc = new XDocument(

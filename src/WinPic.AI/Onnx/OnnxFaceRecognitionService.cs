@@ -27,6 +27,9 @@ public sealed class OnnxFaceRecognitionService : IDisposable
     private int _detectSize = 640;
     private bool _disposed;
 
+    public string ActiveProvider { get; private set; } = "Uninitialized";
+    public string? LastError { get; private set; }
+
     public OnnxFaceRecognitionService(OnnxModelManager models, ICatalogRepository catalog)
     {
         _models = models;
@@ -34,6 +37,57 @@ public sealed class OnnxFaceRecognitionService : IDisposable
     }
 
     public bool IsReady => _models.AreFaceModelsInstalled;
+
+    public async Task<IReadOnlyList<DetectedFaceWithEmbedding>> DetectAndEmbedFacesFromBgraAsync(
+        DecodedImageBuffer image,
+        float scoreThreshold = 0.40f,
+        int maxFaces = 12,
+        CancellationToken ct = default)
+    {
+        if (!IsReady || image.Width < 16 || image.Height < 16) return [];
+        if (!await EnsureSessionsAsync(ct).ConfigureAwait(false)) return [];
+
+        using var bitmap = new SKBitmap(new SKImageInfo(image.Width, image.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
+        System.Runtime.InteropServices.Marshal.Copy(image.BgraPixels, 0, bitmap.GetPixels(), image.BgraPixels.Length);
+        return DetectAndEmbedFromBitmap(bitmap, scoreThreshold, maxFaces, ct);
+    }
+
+    public async Task<IReadOnlyList<DetectedFaceWithEmbedding>> DetectAndEmbedFacesAsync(
+        byte[] encodedImageBytes,
+        float scoreThreshold = 0.40f,
+        int maxFaces = 12,
+        CancellationToken ct = default)
+    {
+        if (!IsReady || encodedImageBytes.Length == 0) return [];
+        if (!await EnsureSessionsAsync(ct).ConfigureAwait(false)) return [];
+
+        using var bitmap = SKBitmap.Decode(encodedImageBytes);
+        if (bitmap is null || bitmap.Width < 16 || bitmap.Height < 16) return [];
+        return DetectAndEmbedFromBitmap(bitmap, scoreThreshold, maxFaces, ct);
+    }
+
+    private IReadOnlyList<DetectedFaceWithEmbedding> DetectAndEmbedFromBitmap(
+        SKBitmap bitmap,
+        float scoreThreshold,
+        int maxFaces,
+        CancellationToken ct)
+    {
+        var faces = DetectFaces(bitmap, scoreThreshold);
+        if (faces.Count == 0) return [];
+
+        var results = new List<DetectedFaceWithEmbedding>(Math.Min(faces.Count, maxFaces));
+        foreach (var face in faces.Take(maxFaces))
+        {
+            ct.ThrowIfCancellationRequested();
+            var emb = _embedSession is not null ? TryComputeFaceEmbedding(bitmap, face) : null;
+            var rx = Math.Clamp(face.X1 / bitmap.Width, 0f, 1f);
+            var ry = Math.Clamp(face.Y1 / bitmap.Height, 0f, 1f);
+            var rw = Math.Clamp((face.X2 - face.X1) / bitmap.Width, 0.01f, 1f - rx);
+            var rh = Math.Clamp((face.Y2 - face.Y1) / bitmap.Height, 0.01f, 1f - ry);
+            results.Add(new DetectedFaceWithEmbedding(rx, ry, rw, rh, face.Score, emb));
+        }
+        return results;
+    }
 
     public async Task<IReadOnlyList<SuggestionChip>> RecognizeKnownPeopleAsync(
         IReadOnlyList<byte[]> sampleThumbnails,
@@ -146,25 +200,35 @@ public sealed class OnnxFaceRecognitionService : IDisposable
             if (_detectSession is not null && _embedSession is not null) return true;
             if (!IsReady) return false;
 
-            _detectSession ??= OnnxModelManager.CreateSessionWithFallback(_models.GetModelPath(OnnxModelManager.FaceDetectModel));
-            _embedSession ??= OnnxModelManager.CreateSessionWithFallback(_models.GetModelPath(OnnxModelManager.FaceEmbedModel));
+            LastError = null;
+            var detPath = _models.GetModelPath(OnnxModelManager.FaceDetectModel);
+            var embPath = _models.GetModelPath(OnnxModelManager.FaceEmbedModel);
 
-            var detInputName = _detectSession.InputNames[0];
-            if (_detectSession.InputMetadata.TryGetValue(detInputName, out var meta) &&
-                meta.Dimensions is { Length: >= 4 } dims && dims[2] > 0)
+            // SCRFD det_500m.onnx uses dynamic spatial shapes that frequently fail at .Run() time on DirectML,
+            // so we probe with a dummy tensor and automatically fall back to fast CPU execution (~18 ms/photo).
+            var detProvider = "CPU";
+            if (_detectSession is null)
             {
-                _detectSize = dims[2];
-            }
-            else
-            {
-                // Dynamic input size supported by SCRFD -> 320x320 is 4x faster on thumbnails with full accuracy
-                _detectSize = 320;
+                var (detSess, prov, _) = OnnxModelManager.CreatePinnedDirectMlOrCpuSession(detPath, targetHeight: 640, targetWidth: 640);
+                _detectSession = detSess;
+                _detectSize = ResolveDetectSize(detSess);
+                detProvider = prov;
             }
 
-            return true;
+            var embProvider = "CPU";
+            if (_embedSession is null)
+            {
+                var (embSess, prov, _) = OnnxModelManager.CreatePinnedDirectMlOrCpuSession(embPath, targetHeight: 112, targetWidth: 112);
+                _embedSession = embSess;
+                embProvider = prov;
+            }
+            ActiveProvider = detProvider == embProvider ? detProvider : $"{detProvider}/{embProvider}";
+
+            return _detectSession is not null && _embedSession is not null;
         }
-        catch
+        catch (Exception ex)
         {
+            LastError = ex.Message;
             return false;
         }
         finally
@@ -173,10 +237,22 @@ public sealed class OnnxFaceRecognitionService : IDisposable
         }
     }
 
+    private static int ResolveDetectSize(InferenceSession session)
+    {
+        var detInputName = session.InputNames[0];
+        if (session.InputMetadata.TryGetValue(detInputName, out var meta) &&
+            meta.Dimensions is { Length: >= 4 } dims && dims[2] > 0)
+        {
+            return dims[2];
+        }
+        // SCRFD-500M is natively calibrated for 640x640 (detects small & medium faces reliably)
+        return 640;
+    }
+
     /// <summary>
-    /// Runs SCRFD-500M face detection across strides 8, 16, 32 (2 anchors/cell) and applies NMS.
+    /// Runs SCRFD-500M face detection across strides 8, 16, 32 (1 or 2 anchors/cell) and applies NMS.
     /// </summary>
-    private List<DetectedFace> DetectFaces(SKBitmap bitmap, float scoreThreshold = 0.48f)
+    private List<DetectedFace> DetectFaces(SKBitmap bitmap, float scoreThreshold = 0.40f)
     {
         if (_detectSession is null) return [];
 
@@ -195,18 +271,18 @@ public sealed class OnnxFaceRecognitionService : IDisposable
             }
 
             var tensor = new DenseTensor<float>([1, 3, inputSize, inputSize]);
-            var pixels = canvasBmp.Pixels;
-            for (var y = 0; y < inputSize; y++)
+            var bgraLen = inputSize * inputSize * 4;
+            var rawBgra = new byte[bgraLen];
+            System.Runtime.InteropServices.Marshal.Copy(canvasBmp.GetPixels(), rawBgra, 0, bgraLen);
+            var planeSize = inputSize * inputSize;
+            var tensorBuf = tensor.Buffer.Span;
+            const float inv128 = 1f / 128f;
+            for (var i = 0; i < planeSize; i++)
             {
-                var rowOff = y * inputSize;
-                for (var x = 0; x < inputSize; x++)
-                {
-                    var px = pixels[rowOff + x];
-                    // SCRFD uses BGR or RGB normalized by (px - 127.5) / 128.0
-                    tensor[0, 0, y, x] = (px.Red - 127.5f) / 128.0f;
-                    tensor[0, 1, y, x] = (px.Green - 127.5f) / 128.0f;
-                    tensor[0, 2, y, x] = (px.Blue - 127.5f) / 128.0f;
-                }
+                var off = i * 4;
+                tensorBuf[i] = (rawBgra[off + 2] - 127.5f) * inv128;                 // R
+                tensorBuf[planeSize + i] = (rawBgra[off + 1] - 127.5f) * inv128;     // G
+                tensorBuf[planeSize * 2 + i] = (rawBgra[off] - 127.5f) * inv128;     // B
             }
 
             var inputName = _detectSession.InputNames[0];
@@ -220,8 +296,25 @@ public sealed class OnnxFaceRecognitionService : IDisposable
                 {
                     if (r.Value is not Tensor<float> t) continue;
                     var dims = t.Dimensions;
-                    var lastDim = dims[^1];
-                    var anchorCount = dims.Length == 3 ? dims[1] : dims[0];
+                    if (dims.Length == 0) continue;
+
+                    int anchorCount;
+                    int lastDim;
+                    if (dims.Length == 1)
+                    {
+                        anchorCount = dims[0];
+                        lastDim = 1;
+                    }
+                    else if (dims.Length == 2)
+                    {
+                        anchorCount = dims[0];
+                        lastDim = dims[1];
+                    }
+                    else
+                    {
+                        anchorCount = dims[1];
+                        lastDim = dims[^1];
+                    }
 
                     if (lastDim == 1)
                     {
@@ -234,9 +327,12 @@ public sealed class OnnxFaceRecognitionService : IDisposable
                 }
             }
 
-            if (scoreTensors.Count == 0 || bboxTensors.Count == 0) return [];
+            if (scoreTensors.Count == 0 || bboxTensors.Count == 0)
+            {
+                LastError = $"Unexpected SCRFD output tensors (scores={scoreTensors.Count}, bboxes={bboxTensors.Count}).";
+                return [];
+            }
 
-            // Match score & bbox heads by anchor count (stride 8 -> largest anchor count, stride 16 -> mid, stride 32 -> smallest)
             int[] strides = [8, 16, 32];
             var rawDetections = new List<DetectedFace>();
 
@@ -244,12 +340,22 @@ public sealed class OnnxFaceRecognitionService : IDisposable
             {
                 var gridW = inputSize / stride;
                 var gridH = inputSize / stride;
-                var expectedAnchors = gridW * gridH * 2; // SCRFD uses 2 anchors per cell
+                var cells = gridW * gridH;
 
-                var scoreEntry = scoreTensors.FirstOrDefault(s => s.AnchorCount == expectedAnchors);
-                var bboxEntry = bboxTensors.FirstOrDefault(b => b.AnchorCount == expectedAnchors);
+                // Support both 2-anchor (buffalo_s SCRFD-500M) and 1-anchor variants cleanly
+                var scoreEntry = scoreTensors.FirstOrDefault(s => s.AnchorCount == cells * 2);
+                var bboxEntry = bboxTensors.FirstOrDefault(b => b.AnchorCount == cells * 2);
+                var anchorsPerCell = 2;
+
+                if (scoreEntry.Data is null || bboxEntry.Data is null)
+                {
+                    scoreEntry = scoreTensors.FirstOrDefault(s => s.AnchorCount == cells);
+                    bboxEntry = bboxTensors.FirstOrDefault(b => b.AnchorCount == cells);
+                    anchorsPerCell = 1;
+                }
                 if (scoreEntry.Data is null || bboxEntry.Data is null) continue;
 
+                var expectedAnchors = cells * anchorsPerCell;
                 var scores = scoreEntry.Data;
                 var bboxes = bboxEntry.Data;
 
@@ -258,7 +364,7 @@ public sealed class OnnxFaceRecognitionService : IDisposable
                     var score = scores[idx];
                     if (score < scoreThreshold) continue;
 
-                    var cellIdx = idx / 2;
+                    var cellIdx = idx / anchorsPerCell;
                     var gy = cellIdx / gridW;
                     var gx = cellIdx % gridW;
                     var cx = gx * stride;
@@ -279,8 +385,9 @@ public sealed class OnnxFaceRecognitionService : IDisposable
 
             return ApplyNms(rawDetections, iouThreshold: 0.40f);
         }
-        catch
+        catch (Exception ex)
         {
+            LastError = ex.Message;
             return [];
         }
     }

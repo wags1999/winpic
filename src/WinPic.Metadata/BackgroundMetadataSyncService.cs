@@ -13,9 +13,12 @@ public sealed class BackgroundMetadataSyncService : IMetadataSyncService
     private readonly ISettingsService _settings;
     private readonly Timer _debounceTimer;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
+    private volatile bool _paused;
+    private volatile bool _dirtyWhilePaused;
     private bool _disposed;
 
     public event EventHandler<MetadataSyncStatus>? StatusChanged;
+    public event EventHandler<string>? FileWriting;
     public MetadataSyncStatus CurrentStatus { get; private set; } = new(0, false, "Synced");
 
     public BackgroundMetadataSyncService(
@@ -29,15 +32,35 @@ public sealed class BackgroundMetadataSyncService : IMetadataSyncService
         _debounceTimer = new Timer(_ => _ = SyncNowAsync(), null, Timeout.Infinite, Timeout.Infinite);
     }
 
+    public void SetPaused(bool paused)
+    {
+        if (_disposed) return;
+        _paused = paused;
+        if (paused)
+        {
+            _debounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+        else if (_dirtyWhilePaused)
+        {
+            _dirtyWhilePaused = false;
+            _debounceTimer.Change(1500, Timeout.Infinite);
+        }
+    }
+
     public void NotifyMetadataDirty()
     {
         if (_disposed) return;
+        if (_paused)
+        {
+            _dirtyWhilePaused = true;
+            return;
+        }
         _debounceTimer.Change(1500, Timeout.Infinite);
     }
 
     public async Task SyncNowAsync(CancellationToken ct = default)
     {
-        if (_disposed) return;
+        if (_disposed || _paused) return;
         if (!await _syncLock.WaitAsync(0, ct).ConfigureAwait(false)) return;
 
         try
@@ -52,7 +75,7 @@ public sealed class BackgroundMetadataSyncService : IMetadataSyncService
                 return;
             }
 
-            while (!ct.IsCancellationRequested && !_disposed)
+            while (!ct.IsCancellationRequested && !_disposed && !_paused)
             {
                 var dirtyItems = await _catalog.GetDirtyMetadataItemsAsync(32, ct).ConfigureAwait(false);
                 if (dirtyItems.Count == 0)
@@ -67,14 +90,28 @@ public sealed class BackgroundMetadataSyncService : IMetadataSyncService
                 var anyProgress = false;
                 foreach (var item in dirtyItems)
                 {
-                    if (ct.IsCancellationRequested || _disposed) break;
+                    if (ct.IsCancellationRequested || _disposed || _paused)
+                    {
+                        if (_paused) _dirtyWhilePaused = true;
+                        break;
+                    }
 
-                    var (success, newModTicks, _) = await _writer.WriteMetadataAsync(item, policy, preserveMod, ct).ConfigureAwait(false);
+                    FileWriting?.Invoke(this, item.FilePath);
+                    var faces = await _catalog.GetFaceRegionsForMediaAsync(item.MediaId, ct).ConfigureAwait(false);
+                    var (success, newModTicks, _) = await _writer.WriteMetadataAsync(item, policy, preserveMod, ct, faces).ConfigureAwait(false);
                     if (success)
                     {
                         await _catalog.MarkMetadataSyncedAsync(item.MediaId, newModTicks, ct).ConfigureAwait(false);
                         anyProgress = true;
                     }
+                }
+
+                if (_paused)
+                {
+                    _dirtyWhilePaused = true;
+                    var rem = await _catalog.GetDirtyMetadataCountAsync(ct).ConfigureAwait(false);
+                    PublishStatus(new MetadataSyncStatus(rem, false, rem > 0 ? $"{rem} file(s) paused for sync" : "Metadata synced"));
+                    break;
                 }
 
                 if (!anyProgress)

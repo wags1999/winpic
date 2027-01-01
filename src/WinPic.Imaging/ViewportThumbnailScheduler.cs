@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using SkiaSharp;
 using WinPic.Core.Abstractions;
 using WinPic.Core.Caching;
 using WinPic.Core.Models;
@@ -25,6 +26,7 @@ public sealed class ViewportThumbnailScheduler : IDisposable
     private readonly BoundedLruCache<int, byte[]> _l1GridCache;
     private readonly BoundedLruCache<int, byte[]> _l1SpriteCache;
     private readonly ConcurrentStack<DecodeWorkItem> _lifoStack = new();
+    private readonly ConcurrentDictionary<int, byte> _checkedLowResUpgradeIds = new();
     private readonly SemaphoreSlim _signal = new(0);
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Thread[] _workerThreads;
@@ -104,8 +106,20 @@ public sealed class ViewportThumbnailScheduler : IDisposable
         var l2Bytes = await _l2Cache.TryReadAsync(mediaId, CacheVariant.GridThumb, ct).ConfigureAwait(false);
         if (l2Bytes is { Length: > 0 })
         {
-            _l1GridCache.Set(mediaId, l2Bytes, l2Bytes.Length);
-            return l2Bytes;
+            // Self-heal legacy pixelated thumbnails (e.g. tiny 96px/160px Windows Explorer or 2005 EXIF thumbnails)
+            // saved in L2 cache before our minimum-resolution guard was added.
+            if (mediaType != MediaType.Video &&
+                l2Bytes.Length < 12288 &&
+                _checkedLowResUpgradeIds.TryAdd(mediaId, 0) &&
+                IsLowResThumbnail(l2Bytes, maxEdgePx))
+            {
+                // Fall through to Tier 3 to re-decode a crisp thumbnail from the actual photo and overwrite L2 cache!
+            }
+            else
+            {
+                _l1GridCache.Set(mediaId, l2Bytes, l2Bytes.Length);
+                return l2Bytes;
+            }
         }
 
         // Tier 3: LIFO Viewport-Prioritized Decode Pool (bounded so giant scroll drags never accumulate dead work)
@@ -121,6 +135,22 @@ public sealed class ViewportThumbnailScheduler : IDisposable
         _signal.Release();
 
         return await tcs.Task.ConfigureAwait(false);
+    }
+
+    private static bool IsLowResThumbnail(byte[] encodedBytes, int targetMaxEdgePx)
+    {
+        try
+        {
+            using var ms = new MemoryStream(encodedBytes, writable: false);
+            using var codec = SKCodec.Create(ms);
+            if (codec is null) return false;
+            var minGoodEdge = Math.Max(200, (int)(targetMaxEdgePx * 0.72));
+            return Math.Max(codec.Info.Width, codec.Info.Height) < minGoodEdge;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void PruneStaleWorkItems()

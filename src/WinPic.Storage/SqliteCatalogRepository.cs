@@ -134,6 +134,22 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                     UpdatedUtcTicks INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS FaceRegions (
+                    FaceId INTEGER PRIMARY KEY AUTOINCREMENT,
+                    MediaId INTEGER NOT NULL REFERENCES MediaItems(MediaId) ON DELETE CASCADE,
+                    PersonId INTEGER NULL REFERENCES People(PersonId) ON DELETE SET NULL,
+                    RectX REAL NOT NULL,
+                    RectY REAL NOT NULL,
+                    RectW REAL NOT NULL,
+                    RectH REAL NOT NULL,
+                    Confidence REAL NOT NULL DEFAULT 1.0,
+                    IsConfirmed INTEGER NOT NULL DEFAULT 0,
+                    Embedding BLOB NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS IX_FaceRegions_Media ON FaceRegions(MediaId);
+                CREATE INDEX IF NOT EXISTS IX_FaceRegions_Person ON FaceRegions(PersonId);
+
                 CREATE INDEX IF NOT EXISTS IX_Folders_Parent ON Folders(ParentFolderId);
                 CREATE INDEX IF NOT EXISTS IX_Media_DateTaken ON MediaItems(DateTakenUtcTicks DESC, MediaId);
                 CREATE INDEX IF NOT EXISTS IX_Media_Folder_Date ON MediaItems(FolderId, DateTakenUtcTicks DESC);
@@ -159,8 +175,10 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
                 """;
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
-            // Non-breaking Phase 2 migration for existing Phase 1 databases
+            // Non-breaking Phase 2 & Phase 4 migrations for existing databases
             await EnsureColumnExistsAsync(conn, "Tags", "ParentTagId", "INTEGER NULL", ct).ConfigureAwait(false);
+            await EnsureColumnExistsAsync(conn, "MediaItems", "FacesScanned", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+            await EnsureColumnExistsAsync(conn, "People", "BirthUtcTicks", "INTEGER NULL", ct).ConfigureAwait(false);
         }
         finally
         {
@@ -2433,18 +2451,92 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
     public async Task<IReadOnlyList<PersonEmbeddingRecord>> GetPeopleEmbeddingsAsync(CancellationToken ct = default)
     {
         await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT PersonId, DisplayName, CentroidEmbedding FROM People ORDER BY DisplayName ASC;";
 
-        var list = new List<PersonEmbeddingRecord>();
-        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        var peopleRows = new List<(int PersonId, string DisplayName, float[] Centroid, long? BirthUtcTicks)>();
+        await using (var cmd = conn.CreateCommand())
         {
-            var blob = (byte[])r[2];
-            if (blob.Length == 0 || blob.Length % sizeof(float) != 0) continue;
-            var floats = new float[blob.Length / sizeof(float)];
-            Buffer.BlockCopy(blob, 0, floats, 0, blob.Length);
-            list.Add(new PersonEmbeddingRecord(r.GetInt32(0), r.GetString(1), floats));
+            cmd.CommandText = "SELECT PersonId, DisplayName, CentroidEmbedding, BirthUtcTicks FROM People ORDER BY DisplayName ASC;";
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                if (r.IsDBNull(2)) continue;
+                var blob = (byte[])r[2];
+                if (blob.Length == 0 || blob.Length % sizeof(float) != 0) continue;
+                var floats = new float[blob.Length / sizeof(float)];
+                Buffer.BlockCopy(blob, 0, floats, 0, blob.Length);
+                long? birthTicks = r.IsDBNull(3) ? null : r.GetInt64(3);
+                peopleRows.Add((r.GetInt32(0), r.GetString(1), floats, birthTicks));
+            }
+        }
+
+        // Compute per-5-year Era Centroids from confirmed faces so baby/child/adult eras stay distinct per person!
+        var eraAccum = new Dictionary<(int PersonId, int EraBucket), (float[] Sum, int Count)>();
+        if (peopleRows.Count > 0)
+        {
+            await using var eraCmd = conn.CreateCommand();
+            eraCmd.CommandText = """
+                SELECT fr.PersonId, fr.Embedding, COALESCE(NULLIF(m.DateTakenUtcTicks, 0), m.FileModifiedUtcTicks)
+                FROM FaceRegions fr
+                JOIN MediaItems m ON m.MediaId = fr.MediaId
+                WHERE fr.IsConfirmed = 1
+                  AND fr.PersonId IS NOT NULL
+                  AND fr.Embedding IS NOT NULL
+                  AND length(fr.Embedding) >= 16;
+                """;
+            await using var er = await eraCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await er.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var pid = er.GetInt32(0);
+                var ticks = er.IsDBNull(2) ? 0L : er.GetInt64(2);
+                if (ticks <= 0) continue;
+                int year;
+                try { year = new DateTime(ticks, DateTimeKind.Utc).Year; }
+                catch { continue; }
+                if (year < 1850 || year > 2150) continue;
+
+                var blob = (byte[])er[1];
+                var vec = BytesToFloats(blob);
+                if (vec.Length == 0) continue;
+
+                var key = (pid, year / 5);
+                if (!eraAccum.TryGetValue(key, out var acc))
+                {
+                    acc = (new float[vec.Length], 0);
+                }
+                if (acc.Sum.Length != vec.Length) continue;
+                for (var i = 0; i < vec.Length; i++) acc.Sum[i] += vec[i];
+                eraAccum[key] = (acc.Sum, acc.Count + 1);
+            }
+        }
+
+        var erasByPerson = new Dictionary<int, List<PersonEraCentroid>>();
+        foreach (var ((pid, eraBucket), (sum, count)) in eraAccum)
+        {
+            if (count <= 0) continue;
+            double normSq = 0;
+            for (var i = 0; i < sum.Length; i++)
+            {
+                sum[i] /= count;
+                normSq += sum[i] * sum[i];
+            }
+            var norm = (float)Math.Sqrt(normSq);
+            if (norm > 1e-6f)
+            {
+                for (var i = 0; i < sum.Length; i++) sum[i] /= norm;
+            }
+            if (!erasByPerson.TryGetValue(pid, out var eraList))
+            {
+                eraList = new List<PersonEraCentroid>();
+                erasByPerson[pid] = eraList;
+            }
+            eraList.Add(new PersonEraCentroid(eraBucket, sum, count));
+        }
+
+        var list = new List<PersonEmbeddingRecord>(peopleRows.Count);
+        foreach (var (pid, name, centroid, birthTicks) in peopleRows)
+        {
+            erasByPerson.TryGetValue(pid, out var eras);
+            list.Add(new PersonEmbeddingRecord(pid, name, centroid, birthTicks, eras));
         }
         return list;
     }
@@ -2579,6 +2671,854 @@ public sealed class SqliteCatalogRepository : ICatalogRepository
         }
 
         return string.Join(" AND ", cleaned);
+    }
+
+    // ─── Phase 4: People & Face Regions ───
+
+    public async Task<IReadOnlyList<FaceRegionItem>> GetFaceRegionsForMediaAsync(int mediaId, CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT fr.FaceId, fr.MediaId, fr.PersonId, COALESCE(p.DisplayName, ''),
+                   fr.RectX, fr.RectY, fr.RectW, fr.RectH, fr.Confidence, fr.IsConfirmed, fr.Embedding,
+                   f.Path, m.FileName, COALESCE(NULLIF(m.DateTakenUtcTicks, 0), m.FileModifiedUtcTicks)
+            FROM FaceRegions fr
+            JOIN MediaItems m ON m.MediaId = fr.MediaId
+            JOIN Folders f ON f.FolderId = m.FolderId
+            LEFT JOIN People p ON p.PersonId = fr.PersonId
+            WHERE fr.MediaId = @mediaId
+            ORDER BY fr.RectX ASC;
+            """;
+        cmd.Parameters.AddWithValue("@mediaId", mediaId);
+
+        var list = new List<FaceRegionItem>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(ReadFaceRegionRow(r));
+        }
+        return list;
+    }
+
+    public async Task SaveDetectedFacesForMediaAsync(int mediaId, IReadOnlyList<FaceRegionItem> faces, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            // Preserve user-confirmed face boxes and read their rectangles so re-scanning never duplicates confirmed faces
+            var confirmedRects = new List<(double X, double Y, double W, double H)>();
+            await using (var getConf = conn.CreateCommand())
+            {
+                getConf.Transaction = tx;
+                getConf.CommandText = "SELECT RectX, RectY, RectW, RectH FROM FaceRegions WHERE MediaId = @mediaId AND IsConfirmed = 1;";
+                getConf.Parameters.AddWithValue("@mediaId", mediaId);
+                await using var cr = await getConf.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await cr.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    confirmedRects.Add((cr.GetDouble(0), cr.GetDouble(1), cr.GetDouble(2), cr.GetDouble(3)));
+                }
+            }
+
+            // Replace unconfirmed auto-detected faces while preserving user-confirmed ones
+            await using (var del = conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM FaceRegions WHERE MediaId = @mediaId AND IsConfirmed = 0;";
+                del.Parameters.AddWithValue("@mediaId", mediaId);
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            if (faces.Count > 0)
+            {
+                await using var ins = conn.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText = """
+                    INSERT INTO FaceRegions (MediaId, PersonId, RectX, RectY, RectW, RectH, Confidence, IsConfirmed, Embedding)
+                    VALUES (@mediaId, @personId, @rx, @ry, @rw, @rh, @conf, @confirmed, @emb);
+                    """;
+                var pMedia = ins.Parameters.Add("@mediaId", SqliteType.Integer);
+                var pPerson = ins.Parameters.Add("@personId", SqliteType.Integer);
+                var pRx = ins.Parameters.Add("@rx", SqliteType.Real);
+                var pRy = ins.Parameters.Add("@ry", SqliteType.Real);
+                var pRw = ins.Parameters.Add("@rw", SqliteType.Real);
+                var pRh = ins.Parameters.Add("@rh", SqliteType.Real);
+                var pConf = ins.Parameters.Add("@conf", SqliteType.Real);
+                var pConfFlag = ins.Parameters.Add("@confirmed", SqliteType.Integer);
+                var pEmb = ins.Parameters.Add("@emb", SqliteType.Blob);
+
+                foreach (var face in faces)
+                {
+                    if (!face.IsConfirmed && OverlapsAnyConfirmedFace(face.RectX, face.RectY, face.RectW, face.RectH, confirmedRects))
+                    {
+                        continue;
+                    }
+
+                    pMedia.Value = mediaId;
+                    pPerson.Value = face.PersonId.HasValue ? face.PersonId.Value : DBNull.Value;
+                    pRx.Value = face.RectX;
+                    pRy.Value = face.RectY;
+                    pRw.Value = face.RectW;
+                    pRh.Value = face.RectH;
+                    pConf.Value = face.Confidence;
+                    pConfFlag.Value = face.IsConfirmed ? 1 : 0;
+                    pEmb.Value = face.Embedding is { Length: > 0 } ? FloatsToBytes(face.Embedding) : DBNull.Value;
+                    await ins.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+
+            await using (var mark = conn.CreateCommand())
+            {
+                mark.Transaction = tx;
+                mark.CommandText = "UPDATE MediaItems SET FacesScanned = 1 WHERE MediaId = @mediaId;";
+                mark.Parameters.AddWithValue("@mediaId", mediaId);
+                await mark.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<FaceRegionItem> AddManualFaceRegionAsync(
+        int mediaId,
+        float x,
+        float y,
+        float w,
+        float h,
+        string? personName,
+        CancellationToken ct = default)
+    {
+        int newFaceId;
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using var ins = conn.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO FaceRegions (MediaId, PersonId, RectX, RectY, RectW, RectH, Confidence, IsConfirmed, Embedding)
+                VALUES (@mediaId, NULL, @rx, @ry, @rw, @rh, 1.0, 0, NULL);
+                SELECT last_insert_rowid();
+                """;
+            ins.Parameters.AddWithValue("@mediaId", mediaId);
+            ins.Parameters.AddWithValue("@rx", Math.Clamp(x, 0f, 1f));
+            ins.Parameters.AddWithValue("@ry", Math.Clamp(y, 0f, 1f));
+            ins.Parameters.AddWithValue("@rw", Math.Clamp(w, 0.02f, 1f));
+            ins.Parameters.AddWithValue("@rh", Math.Clamp(h, 0.02f, 1f));
+            newFaceId = Convert.ToInt32(await ins.ExecuteScalarAsync(ct).ConfigureAwait(false));
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+
+        if (!string.IsNullOrWhiteSpace(personName))
+        {
+            await AssignFacesToPersonAsync(new[] { newFaceId }, personName.Trim(), ct).ConfigureAwait(false);
+        }
+
+        var all = await GetFaceRegionsForMediaAsync(mediaId, ct).ConfigureAwait(false);
+        return all.First(f => f.FaceId == newFaceId);
+    }
+
+    public async Task AssignFacesToPersonAsync(IReadOnlyList<int> faceIds, string displayName, CancellationToken ct = default)
+    {
+        var cleanName = displayName?.Trim() ?? string.Empty;
+        if (faceIds.Count == 0 || cleanName.Length == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            // Ensure People row exists
+            await using var upsertPerson = conn.CreateCommand();
+            upsertPerson.Transaction = tx;
+            upsertPerson.CommandText = """
+                INSERT INTO People (DisplayName, CentroidEmbedding)
+                VALUES (@name, X'')
+                ON CONFLICT(DisplayName) DO NOTHING;
+                SELECT PersonId FROM People WHERE DisplayName = @name;
+                """;
+            upsertPerson.Parameters.AddWithValue("@name", cleanName);
+            var personId = Convert.ToInt32(await upsertPerson.ExecuteScalarAsync(ct).ConfigureAwait(false));
+
+            var mediaIds = new HashSet<int>();
+            await using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE FaceRegions SET PersonId = @pid, IsConfirmed = 1 WHERE FaceId = @fid; SELECT MediaId FROM FaceRegions WHERE FaceId = @fid;";
+                var pPid = upd.Parameters.Add("@pid", SqliteType.Integer);
+                var pFid = upd.Parameters.Add("@fid", SqliteType.Integer);
+                pPid.Value = personId;
+                foreach (var fid in faceIds.Distinct())
+                {
+                    pFid.Value = fid;
+                    var midObj = await upd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                    if (midObj is not null and not DBNull) mediaIds.Add(Convert.ToInt32(midObj));
+                }
+            }
+
+            // Recompute L2-normalized centroid embedding for this person from all confirmed face embeddings
+            await RecomputePersonCentroidInternalAsync(conn, tx, personId, ct).ConfigureAwait(false);
+
+            // Mirror to hierarchical tag "People/<DisplayName>" + mark MetadataDirty for WPG/Lightroom XMP sync
+            var tagPath = $"People/{cleanName}";
+            foreach (var mid in mediaIds)
+            {
+                await AttachTagInternalAsync(conn, tx, mid, tagPath, ct).ConfigureAwait(false);
+                await using var markDirty = conn.CreateCommand();
+                markDirty.Transaction = tx;
+                markDirty.CommandText = "UPDATE MediaItems SET MetadataDirty = 1 WHERE MediaId = @id;";
+                markDirty.Parameters.AddWithValue("@id", mid);
+                await markDirty.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await RefreshFtsRowInternalAsync(conn, tx, mid, ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task RemoveFaceRegionAsync(int faceId, bool deleteRegion, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            int? oldPersonId = null;
+            int mediaId = 0;
+            await using (var get = conn.CreateCommand())
+            {
+                get.Transaction = tx;
+                get.CommandText = "SELECT PersonId, MediaId FROM FaceRegions WHERE FaceId = @fid;";
+                get.Parameters.AddWithValue("@fid", faceId);
+                await using var r = await get.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                if (await r.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    oldPersonId = r.IsDBNull(0) ? null : r.GetInt32(0);
+                    mediaId = r.GetInt32(1);
+                }
+            }
+
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = deleteRegion
+                    ? "DELETE FROM FaceRegions WHERE FaceId = @fid;"
+                    : "UPDATE FaceRegions SET PersonId = NULL, IsConfirmed = 0 WHERE FaceId = @fid;";
+                cmd.Parameters.AddWithValue("@fid", faceId);
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            if (oldPersonId.HasValue)
+            {
+                await RecomputePersonCentroidInternalAsync(conn, tx, oldPersonId.Value, ct).ConfigureAwait(false);
+            }
+
+            if (mediaId > 0)
+            {
+                await using var dirty = conn.CreateCommand();
+                dirty.Transaction = tx;
+                dirty.CommandText = "UPDATE MediaItems SET MetadataDirty = 1 WHERE MediaId = @id;";
+                dirty.Parameters.AddWithValue("@id", mediaId);
+                await dirty.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<PersonSummary>> GetPeopleSummariesAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT p.PersonId, p.DisplayName,
+                   (SELECT COUNT(*) FROM FaceRegions fr WHERE fr.PersonId = p.PersonId) AS FaceCount,
+                   (SELECT COUNT(*) FROM FaceRegions fr WHERE fr.PersonId = p.PersonId AND fr.IsConfirmed = 1) AS ConfirmedCount,
+                   (SELECT f.Path || '\' || m.FileName
+                    FROM FaceRegions fr2
+                    JOIN MediaItems m ON m.MediaId = fr2.MediaId
+                    JOIN Folders f ON f.FolderId = m.FolderId
+                    WHERE fr2.PersonId = p.PersonId
+                    ORDER BY fr2.IsConfirmed DESC, fr2.Confidence DESC
+                    LIMIT 1) AS SamplePath,
+                   (SELECT fr2.RectX FROM FaceRegions fr2 WHERE fr2.PersonId = p.PersonId ORDER BY fr2.IsConfirmed DESC, fr2.Confidence DESC LIMIT 1) AS Rx,
+                   (SELECT fr2.RectY FROM FaceRegions fr2 WHERE fr2.PersonId = p.PersonId ORDER BY fr2.IsConfirmed DESC, fr2.Confidence DESC LIMIT 1) AS Ry,
+                   (SELECT fr2.RectW FROM FaceRegions fr2 WHERE fr2.PersonId = p.PersonId ORDER BY fr2.IsConfirmed DESC, fr2.Confidence DESC LIMIT 1) AS Rw,
+                   (SELECT fr2.RectH FROM FaceRegions fr2 WHERE fr2.PersonId = p.PersonId ORDER BY fr2.IsConfirmed DESC, fr2.Confidence DESC LIMIT 1) AS Rh,
+                   p.BirthUtcTicks
+            FROM People p
+            ORDER BY ConfirmedCount DESC, FaceCount DESC, p.DisplayName ASC;
+            """;
+
+        var list = new List<PersonSummary>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(new PersonSummary
+            {
+                PersonId = r.GetInt32(0),
+                DisplayName = r.GetString(1),
+                FaceCount = r.GetInt32(2),
+                ConfirmedCount = r.GetInt32(3),
+                SampleMediaPath = r.IsDBNull(4) ? null : r.GetString(4),
+                SampleRectX = r.IsDBNull(5) ? 0f : (float)r.GetDouble(5),
+                SampleRectY = r.IsDBNull(6) ? 0f : (float)r.GetDouble(6),
+                SampleRectW = r.IsDBNull(7) ? 0f : (float)r.GetDouble(7),
+                SampleRectH = r.IsDBNull(8) ? 0f : (float)r.GetDouble(8),
+                BirthUtcTicks = r.IsDBNull(9) ? null : r.GetInt64(9)
+            });
+        }
+        return list;
+    }
+
+    public async Task<IReadOnlyList<FaceRegionItem>> GetUnconfirmedFaceRegionsAsync(int limit = 20000, CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT fr.FaceId, fr.MediaId, fr.PersonId, COALESCE(p.DisplayName, ''),
+                   fr.RectX, fr.RectY, fr.RectW, fr.RectH, fr.Confidence, fr.IsConfirmed, fr.Embedding,
+                   f.Path, m.FileName, COALESCE(NULLIF(m.DateTakenUtcTicks, 0), m.FileModifiedUtcTicks)
+            FROM FaceRegions fr
+            JOIN MediaItems m ON m.MediaId = fr.MediaId
+            JOIN Folders f ON f.FolderId = m.FolderId
+            LEFT JOIN People p ON p.PersonId = fr.PersonId
+            WHERE fr.IsConfirmed = 0
+            ORDER BY CASE WHEN fr.PersonId IS NOT NULL THEN 0 ELSE 1 END, fr.Confidence DESC
+            LIMIT @limit;
+            """;
+        cmd.Parameters.AddWithValue("@limit", Math.Clamp(limit, 1, 50000));
+
+        var list = new List<FaceRegionItem>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(ReadFaceRegionRow(r));
+        }
+        return list;
+    }
+
+    public async Task<IReadOnlyList<FaceRegionItem>> GetUnconfirmedFacesForPersonAsync(
+        int personId,
+        int limit = 25000,
+        CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT fr.FaceId, fr.MediaId, fr.PersonId, COALESCE(p.DisplayName, ''),
+                   fr.RectX, fr.RectY, fr.RectW, fr.RectH, fr.Confidence, fr.IsConfirmed, NULL,
+                   f.Path, m.FileName, COALESCE(NULLIF(m.DateTakenUtcTicks, 0), m.FileModifiedUtcTicks)
+            FROM FaceRegions fr
+            JOIN MediaItems m ON m.MediaId = fr.MediaId
+            JOIN Folders f ON f.FolderId = m.FolderId
+            LEFT JOIN People p ON p.PersonId = fr.PersonId
+            WHERE fr.PersonId = @pid AND fr.IsConfirmed = 0
+            ORDER BY fr.Confidence DESC
+            LIMIT @limit;
+            """;
+        cmd.Parameters.AddWithValue("@pid", personId);
+        cmd.Parameters.AddWithValue("@limit", Math.Clamp(limit, 1, 50000));
+
+        var list = new List<FaceRegionItem>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add(ReadFaceRegionRow(r));
+        }
+        return list;
+    }
+
+    public async Task ClearUnconfirmedSuggestionsForPersonAsync(int personId, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE FaceRegions SET PersonId = NULL WHERE PersonId = @pid AND IsConfirmed = 0;";
+            cmd.Parameters.AddWithValue("@pid", personId);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task ClearFaceSuggestionsAsync(IReadOnlyList<int> faceIds, CancellationToken ct = default)
+    {
+        if (faceIds.Count == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "UPDATE FaceRegions SET PersonId = NULL, IsConfirmed = 0 WHERE FaceId = @fid;";
+                var pFid = cmd.Parameters.Add("@fid", SqliteType.Integer);
+                foreach (var fid in faceIds.Distinct())
+                {
+                    pFid.Value = fid;
+                    await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task DeleteFaceRegionsAsync(IReadOnlyList<int> faceIds, CancellationToken ct = default)
+    {
+        if (faceIds.Count == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM FaceRegions WHERE FaceId = @fid;";
+                var pFid = cmd.Parameters.Add("@fid", SqliteType.Integer);
+                foreach (var fid in faceIds.Distinct())
+                {
+                    pFid.Value = fid;
+                    await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task SetPersonBirthDateAsync(int personId, long? birthUtcTicks, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE People SET BirthUtcTicks = @birth WHERE PersonId = @pid;";
+            cmd.Parameters.AddWithValue("@birth", birthUtcTicks.HasValue && birthUtcTicks.Value > 0 ? birthUtcTicks.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@pid", personId);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task BulkUpdateUnconfirmedFaceSuggestionsAsync(IReadOnlyList<(int FaceId, int? PersonId)> updates, CancellationToken ct = default)
+    {
+        if (updates.Count == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "UPDATE FaceRegions SET PersonId = @pid WHERE FaceId = @fid AND IsConfirmed = 0;";
+                var pPid = cmd.Parameters.Add("@pid", SqliteType.Integer);
+                var pFid = cmd.Parameters.Add("@fid", SqliteType.Integer);
+                foreach (var (fid, pid) in updates)
+                {
+                    pFid.Value = fid;
+                    pPid.Value = pid.HasValue ? pid.Value : DBNull.Value;
+                    await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task RenamePersonAsync(int personId, string newDisplayName, CancellationToken ct = default)
+    {
+        var clean = newDisplayName?.Trim() ?? string.Empty;
+        if (clean.Length == 0) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            string? oldName = null;
+            await using (var get = conn.CreateCommand())
+            {
+                get.Transaction = tx;
+                get.CommandText = "SELECT DisplayName FROM People WHERE PersonId = @pid;";
+                get.Parameters.AddWithValue("@pid", personId);
+                oldName = (string?)await get.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            }
+            if (oldName is null || string.Equals(oldName, clean, StringComparison.Ordinal))
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return;
+            }
+
+            await using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE People SET DisplayName = @newName WHERE PersonId = @pid;";
+                upd.Parameters.AddWithValue("@newName", clean);
+                upd.Parameters.AddWithValue("@pid", personId);
+                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            // Rename corresponding People/<Old> tag if present
+            await using (var updTag = conn.CreateCommand())
+            {
+                updTag.Transaction = tx;
+                updTag.CommandText = "UPDATE OR IGNORE Tags SET Name = @newTag WHERE Name = @oldTag;";
+                updTag.Parameters.AddWithValue("@newTag", $"People/{clean}");
+                updTag.Parameters.AddWithValue("@oldTag", $"People/{oldName}");
+                await updTag.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            var mediaIds = new List<int>();
+            await using (var mCmd = conn.CreateCommand())
+            {
+                mCmd.Transaction = tx;
+                mCmd.CommandText = "SELECT DISTINCT MediaId FROM FaceRegions WHERE PersonId = @pid;";
+                mCmd.Parameters.AddWithValue("@pid", personId);
+                await using var r = await mCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false)) mediaIds.Add(r.GetInt32(0));
+            }
+            foreach (var mid in mediaIds)
+            {
+                await using var d = conn.CreateCommand();
+                d.Transaction = tx;
+                d.CommandText = "UPDATE MediaItems SET MetadataDirty = 1 WHERE MediaId = @id;";
+                d.Parameters.AddWithValue("@id", mid);
+                await d.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                await RefreshFtsRowInternalAsync(conn, tx, mid, ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task MergePeopleAsync(int sourcePersonId, int targetPersonId, CancellationToken ct = default)
+    {
+        if (sourcePersonId == targetPersonId) return;
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            string? targetName = null;
+            await using (var get = conn.CreateCommand())
+            {
+                get.Transaction = tx;
+                get.CommandText = "SELECT DisplayName FROM People WHERE PersonId = @pid;";
+                get.Parameters.AddWithValue("@pid", targetPersonId);
+                targetName = (string?)await get.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            }
+            if (targetName is null)
+            {
+                await tx.CommitAsync(ct).ConfigureAwait(false);
+                return;
+            }
+
+            var movedMediaIds = new List<int>();
+            await using (var getM = conn.CreateCommand())
+            {
+                getM.Transaction = tx;
+                getM.CommandText = "SELECT DISTINCT MediaId FROM FaceRegions WHERE PersonId = @src;";
+                getM.Parameters.AddWithValue("@src", sourcePersonId);
+                await using var r = await getM.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false)) movedMediaIds.Add(r.GetInt32(0));
+            }
+
+            await using (var move = conn.CreateCommand())
+            {
+                move.Transaction = tx;
+                move.CommandText = "UPDATE FaceRegions SET PersonId = @dst, IsConfirmed = 1 WHERE PersonId = @src;";
+                move.Parameters.AddWithValue("@dst", targetPersonId);
+                move.Parameters.AddWithValue("@src", sourcePersonId);
+                await move.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await using (var delSrc = conn.CreateCommand())
+            {
+                delSrc.Transaction = tx;
+                delSrc.CommandText = "DELETE FROM People WHERE PersonId = @src;";
+                delSrc.Parameters.AddWithValue("@src", sourcePersonId);
+                await delSrc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await RecomputePersonCentroidInternalAsync(conn, tx, targetPersonId, ct).ConfigureAwait(false);
+
+            foreach (var mid in movedMediaIds)
+            {
+                await AttachTagInternalAsync(conn, tx, mid, $"People/{targetName}", ct).ConfigureAwait(false);
+                await RefreshFtsRowInternalAsync(conn, tx, mid, ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task DeletePersonAsync(int personId, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            await using (var reset = conn.CreateCommand())
+            {
+                reset.Transaction = tx;
+                reset.CommandText = "UPDATE FaceRegions SET PersonId = NULL, IsConfirmed = 0 WHERE PersonId = @pid;";
+                reset.Parameters.AddWithValue("@pid", personId);
+                await reset.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await using (var del = conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM People WHERE PersonId = @pid;";
+                del.Parameters.AddWithValue("@pid", personId);
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<(int MediaId, string FilePath, MediaType MediaType, long DateTakenUtcTicks)>> GetUnscannedPhotosForFacesAsync(
+        int limit = 500,
+        CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT m.MediaId, f.Path, m.FileName, m.MediaType,
+                   COALESCE(NULLIF(m.DateTakenUtcTicks, 0), m.FileModifiedUtcTicks)
+            FROM MediaItems m
+            JOIN Folders f ON f.FolderId = m.FolderId
+            WHERE m.MediaType != 1 AND m.FacesScanned = 0
+            ORDER BY m.DateTakenUtcTicks DESC
+            LIMIT @limit;
+            """;
+        cmd.Parameters.AddWithValue("@limit", Math.Clamp(limit, 1, 5000));
+
+        var list = new List<(int, string, MediaType, long)>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var ticks = r.IsDBNull(4) ? 0L : r.GetInt64(4);
+            list.Add((r.GetInt32(0), Path.Combine(r.GetString(1), r.GetString(2)), (MediaType)r.GetInt32(3), ticks));
+        }
+        return list;
+    }
+
+    public async Task<int> GetUnscannedPhotoCountForFacesAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM MediaItems WHERE MediaType != 1 AND FacesScanned = 0;";
+        var result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return Convert.ToInt32(result);
+    }
+
+    public async Task ResetFaceScanStateAsync(CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE MediaItems SET FacesScanned = 0;";
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private static async Task RecomputePersonCentroidInternalAsync(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        int personId,
+        CancellationToken ct)
+    {
+        var vectors = new List<float[]>();
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT Embedding FROM FaceRegions WHERE PersonId = @pid AND IsConfirmed = 1 AND Embedding IS NOT NULL AND length(Embedding) >= 16;";
+            cmd.Parameters.AddWithValue("@pid", personId);
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var blob = (byte[])r[0];
+                var vec = BytesToFloats(blob);
+                if (vec.Length > 0) vectors.Add(vec);
+            }
+        }
+
+        if (vectors.Count == 0) return;
+
+        var dim = vectors[0].Length;
+        var centroid = new float[dim];
+        var used = 0;
+        foreach (var v in vectors)
+        {
+            if (v.Length != dim) continue;
+            for (var i = 0; i < dim; i++) centroid[i] += v[i];
+            used++;
+        }
+        if (used == 0) return;
+
+        double normSq = 0;
+        for (var i = 0; i < dim; i++)
+        {
+            centroid[i] /= used;
+            normSq += centroid[i] * centroid[i];
+        }
+        var norm = (float)Math.Sqrt(normSq);
+        if (norm > 1e-6f)
+        {
+            for (var i = 0; i < dim; i++) centroid[i] /= norm;
+        }
+
+        await using var upd = conn.CreateCommand();
+        upd.Transaction = tx;
+        upd.CommandText = "UPDATE People SET CentroidEmbedding = @blob WHERE PersonId = @pid;";
+        upd.Parameters.AddWithValue("@blob", FloatsToBytes(centroid));
+        upd.Parameters.AddWithValue("@pid", personId);
+        await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    private static bool OverlapsAnyConfirmedFace(
+        float x,
+        float y,
+        float w,
+        float h,
+        List<(double X, double Y, double W, double H)> confirmedRects)
+    {
+        if (confirmedRects.Count == 0) return false;
+        double ax1 = x, ay1 = y, ax2 = x + w, ay2 = y + h;
+        double areaA = Math.Max(0, ax2 - ax1) * Math.Max(0, ay2 - ay1);
+        if (areaA <= 1e-6) return false;
+
+        foreach (var (bx, by, bw, bh) in confirmedRects)
+        {
+            double bx1 = bx, by1 = by, bx2 = bx + bw, by2 = by + bh;
+            double ix = Math.Max(0, Math.Min(ax2, bx2) - Math.Max(ax1, bx1));
+            double iy = Math.Max(0, Math.Min(ay2, by2) - Math.Max(ay1, by1));
+            double inter = ix * iy;
+            if (inter <= 0) continue;
+            double areaB = Math.Max(0, bw) * Math.Max(0, bh);
+            double union = areaA + areaB - inter;
+            if (union > 1e-6 && (inter / union) >= 0.45)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static FaceRegionItem ReadFaceRegionRow(SqliteDataReader r)
+    {
+        float[]? emb = null;
+        if (!r.IsDBNull(10))
+        {
+            var blob = (byte[])r[10];
+            if (blob.Length >= 16) emb = BytesToFloats(blob);
+        }
+
+        return new FaceRegionItem
+        {
+            FaceId = r.GetInt32(0),
+            MediaId = r.GetInt32(1),
+            PersonId = r.IsDBNull(2) ? null : r.GetInt32(2),
+            PersonName = r.GetString(3),
+            RectX = (float)r.GetDouble(4),
+            RectY = (float)r.GetDouble(5),
+            RectW = (float)r.GetDouble(6),
+            RectH = (float)r.GetDouble(7),
+            Confidence = (float)r.GetDouble(8),
+            IsConfirmed = r.GetInt32(9) != 0,
+            Embedding = emb,
+            MediaFilePath = Path.Combine(r.GetString(11), r.GetString(12)),
+            DateTakenUtcTicks = r.FieldCount > 13 && !r.IsDBNull(13) ? r.GetInt64(13) : 0L
+        };
+    }
+
+    private static byte[] FloatsToBytes(float[] floats)
+    {
+        var bytes = new byte[floats.Length * sizeof(float)];
+        Buffer.BlockCopy(floats, 0, bytes, 0, bytes.Length);
+        return bytes;
+    }
+
+    private static float[] BytesToFloats(byte[] bytes)
+    {
+        if (bytes.Length < sizeof(float)) return [];
+        var floats = new float[bytes.Length / sizeof(float)];
+        Buffer.BlockCopy(bytes, 0, floats, 0, floats.Length * sizeof(float));
+        return floats;
     }
 
     private static string NormalizePath(string path)

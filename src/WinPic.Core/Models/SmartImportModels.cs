@@ -44,10 +44,17 @@ public sealed record CalendarEventItem(
     long EndUtcTicks,
     bool IsAllDay);
 
+public sealed record PersonEraCentroid(
+    int EraBucket, // Year / 5 (e.g. 2000..2004 -> 400, 2025..2029 -> 405)
+    float[] CentroidEmbedding,
+    int FaceCount);
+
 public sealed record PersonEmbeddingRecord(
     int PersonId,
     string DisplayName,
-    float[] CentroidEmbedding);
+    float[] CentroidEmbedding,
+    long? BirthUtcTicks = null,
+    IReadOnlyList<PersonEraCentroid>? EraCentroids = null);
 
 public sealed record NearbyMediaSummary(
     string FolderName,

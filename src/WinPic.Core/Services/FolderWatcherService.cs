@@ -16,6 +16,7 @@ public sealed class FolderWatcherService : IFolderWatcherService
     private readonly ConcurrentDictionary<string, byte> _pendingUpserts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _pendingDeletes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<(string OldPath, string NewPath)> _pendingRenames = new();
+    private readonly ConcurrentDictionary<string, long> _suppressedPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _debounceTimer;
     private readonly SemaphoreSlim _flushLock = new(1, 1);
     private bool _disposed;
@@ -73,9 +74,48 @@ public sealed class FolderWatcherService : IFolderWatcherService
         }
     }
 
+    public void IgnorePathTemporarily(string filePath, TimeSpan? duration = null)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+        try
+        {
+            var full = Path.GetFullPath(filePath);
+            var untilTicks = DateTime.UtcNow.Add(duration ?? TimeSpan.FromSeconds(10)).Ticks;
+            _suppressedPaths[full] = untilTicks;
+
+            // Prune expired entries occasionally so dictionary never grows unbounded
+            if (_suppressedPaths.Count > 512)
+            {
+                var now = DateTime.UtcNow.Ticks;
+                foreach (var kv in _suppressedPaths)
+                {
+                    if (kv.Value < now) _suppressedPaths.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private bool IsPathSuppressed(string filePath)
+    {
+        if (_suppressedPaths.IsEmpty || string.IsNullOrWhiteSpace(filePath)) return false;
+        try
+        {
+            var full = Path.GetFullPath(filePath);
+            if (_suppressedPaths.TryGetValue(full, out var untilTicks))
+            {
+                if (DateTime.UtcNow.Ticks <= untilTicks) return true;
+                _suppressedPaths.TryRemove(full, out _);
+            }
+        }
+        catch { }
+        return false;
+    }
+
     private void OnCreatedOrChanged(object sender, FileSystemEventArgs e)
     {
         if (!MediaFileExtensions.IsSupported(e.FullPath)) return;
+        if (IsPathSuppressed(e.FullPath)) return;
         _pendingDeletes.TryRemove(e.FullPath, out _);
         _pendingUpserts[e.FullPath] = 0;
         ScheduleFlush();
@@ -84,6 +124,7 @@ public sealed class FolderWatcherService : IFolderWatcherService
     private void OnDeleted(object sender, FileSystemEventArgs e)
     {
         if (!MediaFileExtensions.IsSupported(e.FullPath)) return;
+        if (IsPathSuppressed(e.FullPath)) return;
         _pendingUpserts.TryRemove(e.FullPath, out _);
         _pendingDeletes[e.FullPath] = 0;
         ScheduleFlush();
@@ -91,6 +132,7 @@ public sealed class FolderWatcherService : IFolderWatcherService
 
     private void OnRenamed(object sender, RenamedEventArgs e)
     {
+        if (IsPathSuppressed(e.FullPath) || IsPathSuppressed(e.OldFullPath)) return;
         if (MediaFileExtensions.IsSupported(e.OldFullPath) || MediaFileExtensions.IsSupported(e.FullPath))
         {
             _pendingRenames.Enqueue((e.OldFullPath, e.FullPath));

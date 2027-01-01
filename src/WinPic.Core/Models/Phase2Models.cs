@@ -59,6 +59,7 @@ public sealed class AppSettings
     public string ICloudCalDavServer { get; set; } = "https://caldav.icloud.com";
     public string CalendarIcsSource { get; set; } = string.Empty; // .ics URL (https/webcal) or local .ics file path
     public bool EnableOnnxLocalAi { get; set; } = true;
+    public bool AutoScanFacesInBackground { get; set; } = true;
     public bool EnableOllamaVlm { get; set; }
     public string OllamaEndpoint { get; set; } = "http://localhost:11434";
     public string OllamaModel { get; set; } = "gemma3:4b";

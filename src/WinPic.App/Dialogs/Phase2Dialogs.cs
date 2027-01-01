@@ -369,6 +369,12 @@ public static class Phase2Dialogs
             IsChecked = current.EnableOnnxLocalAi
         };
 
+        var autoScanFacesCheck = new CheckBox
+        {
+            Content = "Automatically scan newly imported and added photos for faces in the background",
+            IsChecked = current.AutoScanFacesInBackground
+        };
+
         var onnxStatusText = new TextBlock
         {
             Text = onnxManager?.GetStatusSummary() ?? "ONNX Runtime unavailable",
@@ -530,6 +536,7 @@ public static class Phase2Dialogs
         panel.Children.Add(new Border { Height = 1, Margin = new Thickness(0, 4, 0, 4), Background = new SolidColorBrush(Microsoft.UI.Colors.Gray) { Opacity = 0.25 } });
         panel.Children.Add(new TextBlock { Text = "Local AI (ONNX DirectML + Optional Ollama VLM)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 14 });
         panel.Children.Add(enableOnnxCheck);
+        panel.Children.Add(autoScanFacesCheck);
         panel.Children.Add(onnxStatusText);
         panel.Children.Add(onnxBtnRow);
         panel.Children.Add(onnxDownloadProgress);
@@ -580,6 +587,7 @@ public static class Phase2Dialogs
                 ICloudCalDavServer = string.IsNullOrWhiteSpace(current.ICloudCalDavServer) ? "https://caldav.icloud.com" : current.ICloudCalDavServer,
                 CalendarIcsSource = icsSourceBox.Text.Trim(),
                 EnableOnnxLocalAi = enableOnnxCheck.IsChecked ?? true,
+                AutoScanFacesInBackground = autoScanFacesCheck.IsChecked ?? true,
                 EnableOllamaVlm = enableOllamaCheck.IsChecked ?? false,
                 OllamaEndpoint = string.IsNullOrWhiteSpace(ollamaEndpointBox.Text) ? "http://localhost:11434" : ollamaEndpointBox.Text.Trim(),
                 OllamaModel = string.IsNullOrWhiteSpace(ollamaModelCombo.Text) ? "gemma3:4b" : ollamaModelCombo.Text.Trim(),
@@ -590,6 +598,14 @@ public static class Phase2Dialogs
                 LeftSidebarWidth = current.LeftSidebarWidth
             };
             await vm.SettingsService.SaveAsync(updated);
+            if (updated.AutoScanFacesInBackground && updated.EnableOnnxLocalAi)
+            {
+                vm.ScheduleAutoFaceScan(1500);
+            }
+            else
+            {
+                vm.CancelAutoFaceScan();
+            }
             vm.StatusText = "Settings saved.";
         }
     }

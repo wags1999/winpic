@@ -74,6 +74,27 @@ public interface ICatalogRepository
     // Phase 3: Non-Destructive Edit Recipes
     Task<PhotoEditRecipe?> GetEditRecipeAsync(int mediaId, CancellationToken ct = default);
     Task SaveEditRecipeAsync(int mediaId, PhotoEditRecipe? recipe, CancellationToken ct = default);
+
+    // Phase 4: People & Face Regions
+    Task<IReadOnlyList<FaceRegionItem>> GetFaceRegionsForMediaAsync(int mediaId, CancellationToken ct = default);
+    Task SaveDetectedFacesForMediaAsync(int mediaId, IReadOnlyList<FaceRegionItem> faces, CancellationToken ct = default);
+    Task<FaceRegionItem> AddManualFaceRegionAsync(int mediaId, float x, float y, float w, float h, string? personName, CancellationToken ct = default);
+    Task AssignFacesToPersonAsync(IReadOnlyList<int> faceIds, string displayName, CancellationToken ct = default);
+    Task RemoveFaceRegionAsync(int faceId, bool deleteRegion, CancellationToken ct = default);
+    Task<IReadOnlyList<PersonSummary>> GetPeopleSummariesAsync(CancellationToken ct = default);
+    Task<IReadOnlyList<FaceRegionItem>> GetUnconfirmedFaceRegionsAsync(int limit = 20000, CancellationToken ct = default);
+    Task<IReadOnlyList<FaceRegionItem>> GetUnconfirmedFacesForPersonAsync(int personId, int limit = 25000, CancellationToken ct = default);
+    Task ClearUnconfirmedSuggestionsForPersonAsync(int personId, CancellationToken ct = default);
+    Task ClearFaceSuggestionsAsync(IReadOnlyList<int> faceIds, CancellationToken ct = default);
+    Task DeleteFaceRegionsAsync(IReadOnlyList<int> faceIds, CancellationToken ct = default);
+    Task SetPersonBirthDateAsync(int personId, long? birthUtcTicks, CancellationToken ct = default);
+    Task BulkUpdateUnconfirmedFaceSuggestionsAsync(IReadOnlyList<(int FaceId, int? PersonId)> updates, CancellationToken ct = default);
+    Task RenamePersonAsync(int personId, string newDisplayName, CancellationToken ct = default);
+    Task MergePeopleAsync(int sourcePersonId, int targetPersonId, CancellationToken ct = default);
+    Task DeletePersonAsync(int personId, CancellationToken ct = default);
+    Task<IReadOnlyList<(int MediaId, string FilePath, MediaType MediaType, long DateTakenUtcTicks)>> GetUnscannedPhotosForFacesAsync(int limit = 500, CancellationToken ct = default);
+    Task<int> GetUnscannedPhotoCountForFacesAsync(CancellationToken ct = default);
+    Task ResetFaceScanStateAsync(CancellationToken ct = default);
 }
 
 public interface IImportSuggestionService
@@ -91,13 +112,16 @@ public interface IMetadataWriter
         MediaItem item,
         MetadataWritePolicy policy,
         bool preserveFileModifiedTime,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        IReadOnlyList<FaceRegionItem>? faceRegions = null);
 }
 
 public interface IMetadataSyncService : IDisposable
 {
     event EventHandler<MetadataSyncStatus>? StatusChanged;
+    event EventHandler<string>? FileWriting;
     MetadataSyncStatus CurrentStatus { get; }
+    void SetPaused(bool paused);
     void NotifyMetadataDirty();
     Task SyncNowAsync(CancellationToken ct = default);
 }
@@ -168,6 +192,62 @@ public interface IPhotoEditService
         CancellationToken ct = default);
 }
 
+public interface ICreateSuiteService
+{
+    Task<(DecodedImageBuffer? Result, string? Error)> CreateCollageAsync(
+        IReadOnlyList<(string FilePath, MediaType MediaType, string Caption, IReadOnlyList<FaceRegionItem>? Faces)> inputs,
+        CollageOptions options,
+        CancellationToken ct = default);
+
+    Task<(DecodedImageBuffer? Result, string? Error)> StitchPanoramaAsync(
+        IReadOnlyList<(string FilePath, MediaType MediaType)> inputs,
+        PanoramaOptions options,
+        CancellationToken ct = default);
+
+    Task<(AlignedPhotoSet? Set, string? Error)> AlignPhotosForFuseAsync(
+        IReadOnlyList<(string FilePath, MediaType MediaType)> inputs,
+        int baseIndex,
+        int maxEdgePx = 1400,
+        CancellationToken ct = default);
+
+    DecodedImageBuffer RenderPhotoFuse(AlignedPhotoSet alignedSet, IReadOnlyList<PhotoFusePatch> patches);
+
+    Task<(string? OutputPath, string? Error)> SaveBufferAsJpegAsync(
+        DecodedImageBuffer buffer,
+        string outputPath,
+        int quality = 92,
+        CancellationToken ct = default);
+}
+
+public interface IPrintStudioService
+{
+    int GetPageCount(int photoCount, PrintStudioOptions options);
+    Task<DecodedImageBuffer?> RenderPreviewPageAsync(
+        IReadOnlyList<(string FilePath, MediaType MediaType, string FileName, string DateText, PhotoEditRecipe? Recipe)> items,
+        PrintStudioOptions options,
+        int pageIndex,
+        int previewMaxEdgePx = 960,
+        CancellationToken ct = default);
+
+    Task<(string? PdfPath, string? Error)> ExportPrintPdfAsync(
+        IReadOnlyList<(string FilePath, MediaType MediaType, string FileName, string DateText, PhotoEditRecipe? Recipe)> items,
+        PrintStudioOptions options,
+        string outputPdfPath,
+        CancellationToken ct = default);
+}
+
+public interface IPeopleTaggingService
+{
+    bool IsFaceAiReady { get; }
+    string? LastDiagnosticError { get; }
+    string ActiveProvider { get; }
+    Task<IReadOnlyList<FaceRegionItem>> ScanSinglePhotoAsync(int mediaId, string filePath, MediaType mediaType, CancellationToken ct = default);
+    Task<(int Scanned, int FacesFound, int DecodeFailed)> ScanLibraryPendingAsync(IProgress<FaceScanProgress>? progress = null, bool resetAllFirst = false, CancellationToken ct = default);
+    Task<IReadOnlyList<FaceClusterSummary>> GetUnconfirmedClustersAsync(float similarityThreshold = 0.52f, CancellationToken ct = default);
+    Task<int> RematchAllUnconfirmedSuggestionsAsync(CancellationToken ct = default);
+    Task<byte[]?> CropFaceThumbnailJpegAsync(string filePath, float rx, float ry, float rw, float rh, int sizePx = 112, CancellationToken ct = default);
+}
+
 public interface IMediaFileOperationsService
 {
     Task<(bool Success, string? Error)> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default);
@@ -200,4 +280,5 @@ public interface IFolderWatcherService : IDisposable
     void WatchFolder(string path);
     void UnwatchFolder(string path);
     void UnwatchAll();
+    void IgnorePathTemporarily(string filePath, TimeSpan? duration = null);
 }

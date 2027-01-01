@@ -76,6 +76,8 @@ public partial class App : Application
         services.AddSingleton<IMetadataSyncService, BackgroundMetadataSyncService>();
         services.AddSingleton<IImageDecoder, WicSkiaImageDecoder>();
         services.AddSingleton<IPhotoEditService, PhotoEditPipelineService>();
+        services.AddSingleton<ICreateSuiteService, CreateSuiteService>();
+        services.AddSingleton<IPrintStudioService, PrintStudioService>();
         services.AddSingleton<IImageAutoRotator, WicImageAutoRotator>();
         services.AddSingleton<IMediaFileOperationsService, WindowsMediaFileOperationsService>();
         services.AddSingleton<ViewportThumbnailScheduler>();
@@ -92,6 +94,7 @@ public partial class App : Application
         services.AddSingleton<HistoricalLibrarySignalProvider>();
         services.AddSingleton<ICloudCalendarService>(sp => new ICloudCalendarService(sp.GetRequiredService<ICatalogRepository>(), appDataRoot));
         services.AddSingleton<OnnxFaceRecognitionService>();
+        services.AddSingleton<IPeopleTaggingService, PeopleTaggingService>();
         services.AddSingleton<OnnxClipVisionService>();
         services.AddSingleton<OllamaVisionClient>();
         services.AddSingleton<IImportSuggestionService, ImportSuggestionOrchestrator>();

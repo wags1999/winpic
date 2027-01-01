@@ -69,6 +69,12 @@ public sealed partial class ImportWindow : Window
         InitializeComponent();
 
         SystemBackdrop = new MicaBackdrop();
+        try
+        {
+            var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+            if (File.Exists(icoPath)) AppWindow.SetIcon(icoPath);
+        }
+        catch { }
         try { AppWindow.Resize(new SizeInt32(1160, 760)); } catch { }
 
         RefreshConnectedDevices();

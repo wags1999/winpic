@@ -44,6 +44,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly IMetadataReader _metadataReader;
     private readonly IImageDecoder _imageDecoder;
     private readonly IPhotoEditService _photoEditService;
+    private readonly ICreateSuiteService _createSuiteService;
+    private readonly IPrintStudioService _printStudioService;
+    private readonly IPeopleTaggingService _peopleService;
 
     private Action<Action>? _uiDispatcher;
     private Action<Action>? _lowPriorityUiDispatcher;
@@ -51,9 +54,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _queryCts;
     private CancellationTokenSource? _indexingCts;
     private readonly SemaphoreSlim _sidebarRefreshLock = new(1, 1);
+    private readonly SemaphoreSlim _autoFaceScanLock = new(1, 1);
     private readonly Timer _catalogRefreshTimer;
+    private readonly Timer _autoFaceScanTimer;
+    private CancellationTokenSource? _autoFaceScanCts;
     private int _catalogRefreshPending;
     private long _suppressWatcherRefreshUntilTicks;
+    private bool _isPeopleHubSessionActive;
+    private bool _peopleHubHasPendingChanges;
+    private bool _deferredCatalogRefreshWhileModal;
     private bool _initialized;
     private bool _disposed;
 
@@ -62,6 +71,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly BoundedLruCache<int, MediaItem> _mediaDetailsCache = new(4000);
     private readonly HashSet<int> _selectedMediaIds = new();
     private int _selectionAnchorIndex = -1;
+    private int _selectionSeq;
 
     public ViewportThumbnailScheduler ThumbnailScheduler { get; }
     public ViewerPreloadCache ViewerPreload { get; }
@@ -70,6 +80,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public ISettingsService SettingsService => _settings;
     public IImageDecoder ImageDecoder => _imageDecoder;
     public IPhotoEditService PhotoEditService => _photoEditService;
+    public ICreateSuiteService CreateSuiteService => _createSuiteService;
+    public IPrintStudioService PrintStudioService => _printStudioService;
+    public IPeopleTaggingService PeopleService => _peopleService;
     public IVideoProcessor VideoProcessor => _videoProcessor;
 
     private PhotoEditRecipe? _copiedEditRecipe;
@@ -397,6 +410,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IMetadataReader metadataReader,
         IImageDecoder imageDecoder,
         IPhotoEditService photoEditService,
+        ICreateSuiteService createSuiteService,
+        IPrintStudioService printStudioService,
+        IPeopleTaggingService peopleService,
         ViewportThumbnailScheduler thumbnailScheduler,
         ViewerPreloadCache viewerPreload,
         BatchRenameService renameService,
@@ -413,17 +429,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _metadataReader = metadataReader;
         _imageDecoder = imageDecoder;
         _photoEditService = photoEditService;
+        _createSuiteService = createSuiteService;
+        _printStudioService = printStudioService;
+        _peopleService = peopleService;
         ThumbnailScheduler = thumbnailScheduler;
         ViewerPreload = viewerPreload;
         RenameService = renameService;
         ImportService = importService;
 
         _catalogRefreshTimer = new Timer(_ => _ = FlushCoalescedCatalogRefreshAsync(), null, Timeout.Infinite, Timeout.Infinite);
+        _autoFaceScanTimer = new Timer(_ => _ = RunAutoFaceScanAsync(), null, Timeout.Infinite, Timeout.Infinite);
 
         _indexer.ProgressChanged += OnIndexerProgressChanged;
         _indexer.CatalogUpdated += OnCatalogUpdated;
         _watcher.FilesChanged += OnCatalogUpdated;
         _metadataSync.StatusChanged += OnMetadataSyncStatusChanged;
+        _metadataSync.FileWriting += OnMetadataSyncFileWriting;
     }
 
     public void SetUiDispatcher(Action<Action> uiDispatcher, Action<Action>? lowPriorityDispatcher = null)
@@ -1152,20 +1173,45 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         var focusId = _selectedMediaIds.Contains(mediaId) ? mediaId : _selectedMediaIds.FirstOrDefault();
-        var item = focusId > 0 ? await _catalog.GetMediaByIdAsync(focusId).ConfigureAwait(false) : null;
-        if (item is not null)
+        var focusIndex = focusId > 0 ? Slots.IndexOfMediaId(focusId) : -1;
+        var selectedCount = _selectedMediaIds.Count;
+        var seq = Interlocked.Increment(ref _selectionSeq);
+
+        // Update selection index & visuals immediately (synchronously before SQLite detail lookup)
+        // so holding down arrow keys advances smoothly at full key-repeat speed without out-of-order jumps!
+        await RunOnUiAsync(() =>
         {
-            _mediaPathCache[item.MediaId] = item.FilePath;
+            if (seq != Volatile.Read(ref _selectionSeq)) return;
+            SelectedMediaId = focusId;
+            SelectedIndex = focusIndex;
+            SelectedCount = selectedCount;
+            SelectionChanged?.Invoke(this, EventArgs.Empty);
+        }).ConfigureAwait(false);
+
+        MediaItem? item = null;
+        if (focusId > 0)
+        {
+            if (!_mediaDetailsCache.TryGet(focusId, out item))
+            {
+                item = await _catalog.GetMediaByIdAsync(focusId).ConfigureAwait(false);
+                if (item is not null)
+                {
+                    _mediaDetailsCache.Set(focusId, item, 1);
+                }
+            }
+            if (item is not null)
+            {
+                _mediaPathCache[item.MediaId] = item.FilePath;
+            }
         }
+
+        if (seq != Volatile.Read(ref _selectionSeq)) return;
 
         await RunOnUiAsync(() =>
         {
-            SelectedMediaId = focusId;
-            SelectedIndex = focusId > 0 ? Slots.IndexOfMediaId(focusId) : -1;
-            SelectedCount = _selectedMediaIds.Count;
+            if (seq != Volatile.Read(ref _selectionSeq)) return;
             SelectedMedia = item;
             EditableCaption = item?.Caption ?? string.Empty;
-            SelectionChanged?.Invoke(this, EventArgs.Empty);
 
             if (IsViewerMode)
             {
@@ -1173,7 +1219,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
         }).ConfigureAwait(false);
 
-        if (IsViewerMode)
+        if (IsViewerMode && seq == Volatile.Read(ref _selectionSeq))
         {
             await TriggerAdjacentPreloadAsync().ConfigureAwait(false);
         }
@@ -2253,6 +2299,358 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return (outputPath, null);
     }
 
+    // ─── Phase 4: People & Face Regions, Create Suite, Print Studio ───
+
+    public void BeginPeopleHubSession()
+    {
+        _isPeopleHubSessionActive = true;
+        _peopleHubHasPendingChanges = false;
+        _deferredCatalogRefreshWhileModal = false;
+        _catalogRefreshTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        Interlocked.Exchange(ref _catalogRefreshPending, 0);
+        CancelAutoFaceScan();
+        _metadataSync.SetPaused(true);
+    }
+
+    public void ScheduleAutoFaceScan(int delayMs = 2500)
+    {
+        if (_disposed || _isPeopleHubSessionActive) return;
+        if (!_settings.Current.EnableOnnxLocalAi || !_settings.Current.AutoScanFacesInBackground) return;
+        if (!_peopleService.IsFaceAiReady) return;
+
+        try
+        {
+            _autoFaceScanTimer.Change(Math.Max(250, delayMs), Timeout.Infinite);
+        }
+        catch (ObjectDisposedException) { }
+    }
+
+    public void CancelAutoFaceScan()
+    {
+        try { _autoFaceScanTimer.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+        var cts = Interlocked.Exchange(ref _autoFaceScanCts, null);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+    }
+
+    private async Task RunAutoFaceScanAsync()
+    {
+        if (_disposed || _isPeopleHubSessionActive) return;
+        if (!_settings.Current.EnableOnnxLocalAi || !_settings.Current.AutoScanFacesInBackground) return;
+        if (!_peopleService.IsFaceAiReady) return;
+        if (!await _autoFaceScanLock.WaitAsync(0).ConfigureAwait(false)) return;
+
+        var cts = new CancellationTokenSource();
+        var prev = Interlocked.Exchange(ref _autoFaceScanCts, cts);
+        try { prev?.Cancel(); prev?.Dispose(); } catch { }
+        var ct = cts.Token;
+
+        try
+        {
+            var pending = await _catalog.GetUnscannedPhotoCountForFacesAsync(ct).ConfigureAwait(false);
+            if (pending <= 0 || ct.IsCancellationRequested || _isPeopleHubSessionActive) return;
+
+            var lastUiUpdateTicks = 0L;
+            var progress = new Progress<FaceScanProgress>(p =>
+            {
+                if (ct.IsCancellationRequested || _disposed) return;
+                var now = Environment.TickCount64;
+                if (p.Scanned < p.Total && now - Interlocked.Read(ref lastUiUpdateTicks) < 350) return;
+                Interlocked.Exchange(ref lastUiUpdateTicks, now);
+
+                PostOnUi(() =>
+                {
+                    if (_disposed || ct.IsCancellationRequested) return;
+                    IndexingStatusText = p.Total > 0
+                        ? $"Auto face scan: {p.Scanned:N0}/{p.Total:N0} ({p.FacesDetected:N0} faces)"
+                        : "Up to date";
+                }, lowPriority: true);
+            });
+
+            var (scanned, facesFound, _) = await Task.Run(
+                () => _peopleService.ScanLibraryPendingAsync(progress, resetAllFirst: false, ct),
+                ct).ConfigureAwait(false);
+
+            if (!ct.IsCancellationRequested && !_disposed)
+            {
+                PostOnUi(() =>
+                {
+                    if (!IsIndexing) IndexingStatusText = "Up to date";
+                    if (scanned > 0)
+                    {
+                        StatusText = facesFound > 0
+                            ? $"Auto face scan finished: found {facesFound:N0} {(facesFound == 1 ? "face" : "faces")} in {scanned:N0} new {(scanned == 1 ? "photo" : "photos")}. Open People Hub to review."
+                            : $"Auto face scan finished ({scanned:N0} new {(scanned == 1 ? "photo" : "photos")} scanned).";
+                    }
+                }, lowPriority: true);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            PostOnUi(() =>
+            {
+                if (!IsIndexing) IndexingStatusText = "Up to date";
+            }, lowPriority: true);
+        }
+        catch
+        {
+            PostOnUi(() =>
+            {
+                if (!IsIndexing) IndexingStatusText = "Up to date";
+            }, lowPriority: true);
+        }
+        finally
+        {
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _autoFaceScanCts, null, cts), cts))
+            {
+                cts.Dispose();
+            }
+            _autoFaceScanLock.Release();
+        }
+    }
+
+    public async Task EndPeopleHubSessionAsync()
+    {
+        _isPeopleHubSessionActive = false;
+        var hadChanges = _peopleHubHasPendingChanges;
+        var hadDeferredRefresh = _deferredCatalogRefreshWhileModal;
+        _peopleHubHasPendingChanges = false;
+        _deferredCatalogRefreshWhileModal = false;
+
+        _metadataSync.SetPaused(false);
+
+        if (hadChanges)
+        {
+            Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(5).Ticks);
+            _mediaDetailsCache.Clear();
+            await RefreshSidebarAsync().ConfigureAwait(false);
+            await RefreshSelectionAfterMutationAsync(requeryGrid: false).ConfigureAwait(false);
+            _metadataSync.NotifyMetadataDirty();
+        }
+        else if (hadDeferredRefresh)
+        {
+            await FlushCoalescedCatalogRefreshAsync().ConfigureAwait(false);
+        }
+    }
+
+    public Task<IReadOnlyList<FaceRegionItem>> GetFaceRegionsAsync(int mediaId, CancellationToken ct = default)
+        => _catalog.GetFaceRegionsForMediaAsync(mediaId, ct);
+
+    public async Task<IReadOnlyList<FaceRegionItem>> ScanSinglePhotoFacesAsync(MediaItem item, CancellationToken ct = default)
+    {
+        var faces = await _peopleService.ScanSinglePhotoAsync(item.MediaId, item.FilePath, item.MediaType, ct).ConfigureAwait(false);
+        PostOnUi(() => StatusText = faces.Count == 0
+            ? $"No faces detected in {item.FileName}."
+            : $"Detected {faces.Count} {(faces.Count == 1 ? "face" : "faces")} in {item.FileName}.");
+        return faces;
+    }
+
+    public async Task<FaceRegionItem> AddManualFaceAsync(int mediaId, float x, float y, float w, float h, string? personName)
+    {
+        var created = await _catalog.AddManualFaceRegionAsync(mediaId, x, y, w, h, personName).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(personName))
+        {
+            _metadataSync.NotifyMetadataDirty();
+            await RefreshSidebarAsync().ConfigureAwait(false);
+            await RefreshSelectionAfterMutationAsync(requeryGrid: false).ConfigureAwait(false);
+        }
+        return created;
+    }
+
+    public async Task AssignFacesToPersonAsync(IReadOnlyList<int> faceIds, string displayName)
+    {
+        await _catalog.AssignFacesToPersonAsync(faceIds, displayName).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+            PostOnUi(() => StatusText = $"Tagged {faceIds.Count} {(faceIds.Count == 1 ? "face" : "faces")} as {displayName}.");
+            return;
+        }
+
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+        _metadataSync.NotifyMetadataDirty();
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        await RefreshSelectionAfterMutationAsync(requeryGrid: false).ConfigureAwait(false);
+        PostOnUi(() => StatusText = $"Tagged {faceIds.Count} {(faceIds.Count == 1 ? "face" : "faces")} as {displayName}.");
+    }
+
+    public async Task RemoveFaceRegionAsync(int faceId, bool deleteRegion)
+    {
+        await _catalog.RemoveFaceRegionAsync(faceId, deleteRegion).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+            return;
+        }
+        _metadataSync.NotifyMetadataDirty();
+    }
+
+    public Task<IReadOnlyList<PersonSummary>> GetPeopleSummariesAsync(CancellationToken ct = default)
+        => _catalog.GetPeopleSummariesAsync(ct);
+
+    public Task<IReadOnlyList<FaceRegionItem>> GetUnconfirmedFacesForPersonAsync(int personId, int limit = 25000, CancellationToken ct = default)
+        => _catalog.GetUnconfirmedFacesForPersonAsync(personId, limit, ct);
+
+    public async Task ClearUnconfirmedSuggestionsForPersonAsync(int personId)
+    {
+        await _catalog.ClearUnconfirmedSuggestionsForPersonAsync(personId).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+        }
+        PostOnUi(() => StatusText = "Cleared unconfirmed face suggestions.");
+    }
+
+    public async Task ClearFaceSuggestionsAsync(IReadOnlyList<int> faceIds)
+    {
+        if (faceIds.Count == 0) return;
+        await _catalog.ClearFaceSuggestionsAsync(faceIds).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+        }
+        PostOnUi(() => StatusText = $"Cleared {faceIds.Count:N0} face {(faceIds.Count == 1 ? "suggestion" : "suggestions")}.");
+    }
+
+    public async Task DeleteFaceRegionsAsync(IReadOnlyList<int> faceIds)
+    {
+        if (faceIds.Count == 0) return;
+        await _catalog.DeleteFaceRegionsAsync(faceIds).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+        }
+        PostOnUi(() => StatusText = $"Removed {faceIds.Count:N0} face {(faceIds.Count == 1 ? "detection" : "detections")}.");
+    }
+
+    public async Task SetPersonBirthDateAsync(int personId, long? birthUtcTicks)
+    {
+        await _catalog.SetPersonBirthDateAsync(personId, birthUtcTicks).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+        }
+    }
+
+    public async Task<int> RematchUnconfirmedSuggestionsAsync(CancellationToken ct = default)
+    {
+        var updated = await _peopleService.RematchAllUnconfirmedSuggestionsAsync(ct).ConfigureAwait(false);
+        PostOnUi(() => StatusText = updated == 0
+            ? "Face suggestions are already up to date with your latest people and dates."
+            : $"Refined {updated:N0} face {(updated == 1 ? "suggestion" : "suggestions")} using photo dates and birth dates.");
+        return updated;
+    }
+
+    public async Task RenamePersonAsync(int personId, string newDisplayName)
+    {
+        await _catalog.RenamePersonAsync(personId, newDisplayName).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+            PostOnUi(() => StatusText = $"Renamed person to '{newDisplayName}'.");
+            return;
+        }
+
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+        _metadataSync.NotifyMetadataDirty();
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        PostOnUi(() => StatusText = $"Renamed person to '{newDisplayName}'.");
+    }
+
+    public async Task MergePeopleAsync(int sourcePersonId, int targetPersonId)
+    {
+        await _catalog.MergePeopleAsync(sourcePersonId, targetPersonId).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+            PostOnUi(() => StatusText = "Merged people and updated face centroids.");
+            return;
+        }
+
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+        _metadataSync.NotifyMetadataDirty();
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        PostOnUi(() => StatusText = "Merged people and updated face centroids.");
+    }
+
+    public async Task DeletePersonAsync(int personId)
+    {
+        await _catalog.DeletePersonAsync(personId).ConfigureAwait(false);
+        if (_isPeopleHubSessionActive)
+        {
+            _peopleHubHasPendingChanges = true;
+            PostOnUi(() => StatusText = "Removed person from People Hub.");
+            return;
+        }
+
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        PostOnUi(() => StatusText = "Removed person from People Hub.");
+    }
+
+    public void FilterGalleryByPerson(string personDisplayName)
+    {
+        if (string.IsNullOrWhiteSpace(personDisplayName)) return;
+        IsViewerMode = false;
+        IncludedTagFilters.Clear();
+        ExcludedTagFilters.Clear();
+        IncludedTagFilters.Add($"People/{personDisplayName.Trim()}");
+        ActiveHeaderTitle = $"Person: {personDisplayName.Trim()}";
+        TriggerFilterQuery();
+    }
+
+    public async Task<(string? OutputPath, string? Error)> SaveCreatedPhotoAndIndexAsync(
+        DecodedImageBuffer buffer,
+        string destinationFolder,
+        string fileStem,
+        MediaItem? referenceSource = null,
+        CancellationToken ct = default)
+    {
+        Directory.CreateDirectory(destinationFolder);
+        var outPath = WindowsMediaFileOperationsService.GenerateUniquePath(destinationFolder, fileStem, ".jpg");
+
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(3).Ticks);
+        var (savedPath, err) = await _createSuiteService.SaveBufferAsJpegAsync(buffer, outPath, quality: 92, ct).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(savedPath)) return (null, err);
+
+        var newId = await IndexSingleNewFileAsync(savedPath, referenceSource).ConfigureAwait(false);
+        _mediaDetailsCache.Clear();
+        await RefreshSidebarAsync().ConfigureAwait(false);
+        await ExecuteQueryAsync().ConfigureAwait(false);
+
+        if (newId > 0 && !IsViewerMode)
+        {
+            await SelectMediaAsync(newId).ConfigureAwait(false);
+        }
+
+        PostOnUi(() => StatusText = $"Saved {Path.GetFileName(savedPath)} and added to library.");
+        return (savedPath, null);
+    }
+
+    public async Task RefreshThumbnailsAsync(IReadOnlyList<int> mediaIds)
+    {
+        if (mediaIds.Count == 0) return;
+        var distinct = mediaIds.Distinct().ToArray();
+
+        foreach (var id in distinct)
+        {
+            await ThumbnailScheduler.InvalidateAsync(id).ConfigureAwait(false);
+        }
+
+        await RunOnUiAsync(() =>
+        {
+            foreach (var id in distinct)
+            {
+                MediaThumbnailInvalidated?.Invoke(this, id);
+            }
+            StatusText = distinct.Length == 1
+                ? "Refreshed thumbnail."
+                : $"Refreshed {distinct.Length:N0} thumbnails.";
+        }).ConfigureAwait(false);
+    }
+
     public async Task AfterBatchRenameOrImportAsync()
     {
         _mediaPathCache.Clear();
@@ -2263,6 +2661,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             await RefreshSelectionAfterMutationAsync(requeryGrid: false).ConfigureAwait(false);
         }
+        ScheduleAutoFaceScan(1500);
     }
 
     private async Task RefreshSelectionAfterMutationAsync(bool requeryGrid = true)
@@ -2384,10 +2783,27 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ? $"{e.Stage} ({e.DiscoveredCount:N0} found, {e.ProcessedCount:N0}/{e.TotalQueued:N0} metadata)"
                 : "Up to date";
         }, lowPriority: true);
+
+        if (!e.IsRunning && e.DiscoveredCount > 0)
+        {
+            ScheduleAutoFaceScan(2500);
+        }
+    }
+
+    private void OnMetadataSyncFileWriting(object? sender, string filePath)
+    {
+        _watcher.IgnorePathTemporarily(filePath, TimeSpan.FromSeconds(12));
+        Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(5).Ticks);
     }
 
     private void OnMetadataSyncStatusChanged(object? sender, MetadataSyncStatus status)
     {
+        // Suppress FileSystemWatcher gallery refreshes caused by our own background XMP/EXIF writes
+        if (status.IsSyncing || status.PendingCount > 0)
+        {
+            Volatile.Write(ref _suppressWatcherRefreshUntilTicks, DateTime.UtcNow.AddSeconds(5).Ticks);
+        }
+
         PostOnUi(() =>
         {
             MetadataSyncStatusText = status.LastMessage ?? (status.PendingCount > 0 ? $"{status.PendingCount} pending sync" : "Metadata synced");
@@ -2397,9 +2813,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void OnCatalogUpdated(object? sender, EventArgs e)
     {
         if (_disposed) return;
-        if (ReferenceEquals(sender, _watcher) && DateTime.UtcNow.Ticks < Volatile.Read(ref _suppressWatcherRefreshUntilTicks))
+        if (_isPeopleHubSessionActive)
+        {
+            _deferredCatalogRefreshWhileModal = true;
+            return;
+        }
+        if (ReferenceEquals(sender, _watcher) &&
+            (_metadataSync.CurrentStatus.IsSyncing || DateTime.UtcNow.Ticks < Volatile.Read(ref _suppressWatcherRefreshUntilTicks)))
         {
             return;
+        }
+
+        if (ReferenceEquals(sender, _watcher))
+        {
+            ScheduleAutoFaceScan(3000);
         }
 
         var delayMs = IsIndexing && Slots.Count > 0 ? 3000 : 150;
@@ -2417,6 +2844,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         Interlocked.Exchange(ref _catalogRefreshPending, 0);
+
+        if (_isPeopleHubSessionActive)
+        {
+            _deferredCatalogRefreshWhileModal = true;
+            return;
+        }
 
         try
         {
@@ -2436,8 +2869,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _indexer.CatalogUpdated -= OnCatalogUpdated;
         _watcher.FilesChanged -= OnCatalogUpdated;
         _metadataSync.StatusChanged -= OnMetadataSyncStatusChanged;
+        _metadataSync.FileWriting -= OnMetadataSyncFileWriting;
 
         _catalogRefreshTimer.Dispose();
+        CancelAutoFaceScan();
+        _autoFaceScanTimer.Dispose();
+        _autoFaceScanLock.Dispose();
         _searchDebounceCts?.Cancel();
         _searchDebounceCts?.Dispose();
         _queryCts?.Cancel();

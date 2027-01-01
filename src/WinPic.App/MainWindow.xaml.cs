@@ -13,6 +13,7 @@ using Windows.Storage.Pickers;
 using Windows.System;
 using WinPic.App.Controls;
 using WinPic.App.Dialogs;
+using WinPic.App.Services;
 using WinPic.App.ViewModels;
 using WinPic.Core.Models;
 using WinPic.Core.Services;
@@ -58,6 +59,7 @@ public sealed partial class MainWindow : Window
     private bool _isFastScrolling;
     private double _lastScrollOffset;
     private long _lastScrollTimestamp;
+    private IReadOnlyList<FaceRegionItem> _viewerFaces = [];
 
     private static readonly GalleryViewMode[] AllViewModeMenuOptions =
     [
@@ -102,6 +104,15 @@ public sealed partial class MainWindow : Window
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
+
+        try
+        {
+            var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+            if (File.Exists(icoPath)) AppWindow.SetIcon(icoPath);
+            var pngPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.png");
+            if (File.Exists(pngPath)) TitleBarIcon.Source = new BitmapImage(new Uri(pngPath));
+        }
+        catch { }
 
         _vm.SetUiDispatcher(
             action => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Normal, () => action()),
@@ -923,7 +934,46 @@ public sealed partial class MainWindow : Window
             var capturedItems = selectedItems.ToList();
             exportItem.Click += (_, _) => _ = Phase3Dialogs.ShowBatchExportDialogAsync(this, RootGrid.XamlRoot, _vm, capturedItems);
             menuItems.Add(exportItem);
+
+            // Phase 4: Create > (Collage, Panorama, Photo Fuse) & Print Studio
+            var photoCount = capturedItems.Count(i => i.MediaType != MediaType.Video);
+            if (photoCount >= 2)
+            {
+                var createSub = new MenuFlyoutSubItem
+                {
+                    Text = "Create",
+                    Icon = new FontIcon { Glyph = "\uE8A9" }
+                };
+                var colItem = new MenuFlyoutItem { Text = "Auto Collage..." };
+                colItem.Click += (_, _) => _ = Phase4Dialogs.ShowCollageDialogAsync(RootGrid.XamlRoot, _vm, capturedItems);
+                var panoItem = new MenuFlyoutItem { Text = "Stitch Panorama..." };
+                panoItem.Click += (_, _) => _ = Phase4Dialogs.ShowPanoramaDialogAsync(RootGrid.XamlRoot, _vm, capturedItems);
+                var fuseItem = new MenuFlyoutItem { Text = "Photo Fuse..." };
+                fuseItem.Click += (_, _) => _ = Phase4Dialogs.ShowPhotoFuseDialogAsync(RootGrid.XamlRoot, _vm, capturedItems);
+                createSub.Items.Add(colItem);
+                createSub.Items.Add(panoItem);
+                createSub.Items.Add(fuseItem);
+                menuItems.Add(createSub);
+            }
+
+            var printItem = new MenuFlyoutItem
+            {
+                Text = isSingle ? "Print..." : $"Print ({photoCount:N0} photos)...",
+                Icon = new FontIcon { Glyph = "\uE749" }
+            };
+            printItem.Click += (_, _) => _ = Phase4Dialogs.ShowPrintStudioDialogAsync(this, RootGrid.XamlRoot, _vm, capturedItems);
+            menuItems.Add(printItem);
         }
+
+        // Phase 4: Native Windows Share
+        var sharePaths = selectedItems.Select(i => i.FilePath).ToArray();
+        var shareItem = new MenuFlyoutItem
+        {
+            Text = isSingle ? "Share..." : $"Share ({selectedItems.Count:N0} items)...",
+            Icon = new FontIcon { Glyph = "\uE72D" }
+        };
+        shareItem.Click += (_, _) => WindowsShareHelper.ShareFiles(this, sharePaths);
+        menuItems.Add(shareItem);
 
         if (isSingle && first.MediaType == MediaType.Video)
         {
@@ -1061,6 +1111,14 @@ public sealed partial class MainWindow : Window
         {
             menuItems.Add(convertSub);
         }
+
+        var refreshThumbItem = new MenuFlyoutItem
+        {
+            Text = isSingle ? "Refresh Thumbnail" : $"Refresh Thumbnails ({selectedItems.Count:N0} items)",
+            Icon = new FontIcon { Glyph = "\uE72C" }
+        };
+        refreshThumbItem.Click += (_, _) => _ = _vm.RefreshThumbnailsAsync(selectedIds);
+        menuItems.Add(refreshThumbItem);
 
         if (isSingle)
         {
@@ -1448,6 +1506,19 @@ public sealed partial class MainWindow : Window
 
     private void RecycleRowVisual(RowContainerVisual visual)
     {
+        // If focus was inside a recycled row (e.g. a tile button/caption), move focus safely to GalleryScrollViewer
+        // BEFORE collapsing the row so WinUI 3 FocusManager never ejects focus to the sidebar, search box, or slider!
+        var focused = FocusManager.GetFocusedElement(Content.XamlRoot) as DependencyObject;
+        while (focused is not null)
+        {
+            if (ReferenceEquals(focused, visual.RootHost))
+            {
+                GalleryScrollViewer.Focus(FocusState.Programmatic);
+                break;
+            }
+            focused = VisualTreeHelper.GetParent(focused);
+        }
+
         visual.BoundRowIndex = -1;
         visual.CurrentHeaderGroup = null;
         ReleaseRowTiles(visual);
@@ -1528,8 +1599,14 @@ public sealed partial class MainWindow : Window
 
             if (item.MediaType == MediaType.Video)
             {
+                ViewerFacesToggle.Visibility = Visibility.Collapsed;
+                ViewerAddFaceBtn.Visibility = Visibility.Collapsed;
+                ViewerFaceOverlayCanvas.Visibility = Visibility.Collapsed;
+                ViewerFaceOverlayCanvas.Children.Clear();
+                _viewerFaces = [];
                 EditPhotoViewerBtn.Visibility = Visibility.Collapsed;
                 ExportViewerBtn.Visibility = Visibility.Collapsed;
+                PrintViewerBtn.Visibility = Visibility.Collapsed;
                 PhotoZoomViewer.Visibility = Visibility.Collapsed;
                 ViewerVideoPlayer.Visibility = Visibility.Visible;
                 ViewerVideoPlayer.Stretch = Stretch.Uniform;
@@ -1543,8 +1620,10 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            ViewerFacesToggle.Visibility = Visibility.Visible;
             EditPhotoViewerBtn.Visibility = Visibility.Visible;
             ExportViewerBtn.Visibility = Visibility.Visible;
+            PrintViewerBtn.Visibility = Visibility.Visible;
             ViewerVideoPlayer.Visibility = Visibility.Collapsed;
             VideoToolsBar.Visibility = Visibility.Collapsed;
             PhotoZoomViewer.Visibility = Visibility.Visible;
@@ -1578,6 +1657,16 @@ public sealed partial class MainWindow : Window
                 ViewerPhotoImage.Source = wb;
                 UpdatePhotoFitHostSize();
                 PhotoZoomViewer.ChangeView(0, 0, 1.0f, disableAnimation: true);
+                if (ViewerFacesToggle.IsChecked == true)
+                {
+                    _ = RefreshViewerFacesAsync(item, autoDetectIfEmpty: false);
+                }
+                else
+                {
+                    ViewerFaceOverlayCanvas.Visibility = Visibility.Collapsed;
+                    ViewerFaceOverlayCanvas.Children.Clear();
+                    _viewerFaces = [];
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -2463,6 +2552,291 @@ public sealed partial class MainWindow : Window
         await Phase3Dialogs.ShowVideoTrimDialogAsync(RootGrid.XamlRoot, _vm, item, posSec);
     }
 
+    // --- Phase 4: People Hub, Interactive Face Tagging, Create Suite, Print Studio & Windows Share ---
+
+    private async void OnPeopleHubClicked(object sender, RoutedEventArgs e)
+    {
+        if (PeopleHubHost.Visibility == Visibility.Visible) return;
+        try
+        {
+            await Phase4Dialogs.ShowPeopleHubOverlayAsync(PeopleHubHost, _vm, personName =>
+            {
+                SetFilterBarVisible(true);
+                _vm.FilterGalleryByPerson(personName);
+            });
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"People Hub error: {ex.Message}";
+        }
+    }
+
+    private async void OnCreateCollageClicked(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var items = await GetSelectedOrActiveMediaItemsAsync();
+            await Phase4Dialogs.ShowCollageDialogAsync(RootGrid.XamlRoot, _vm, items);
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"Collage error: {ex.Message}";
+        }
+    }
+
+    private async void OnCreatePanoramaClicked(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var items = await GetSelectedOrActiveMediaItemsAsync();
+            await Phase4Dialogs.ShowPanoramaDialogAsync(RootGrid.XamlRoot, _vm, items);
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"Panorama error: {ex.Message}";
+        }
+    }
+
+    private async void OnCreatePhotoFuseClicked(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var items = await GetSelectedOrActiveMediaItemsAsync();
+            await Phase4Dialogs.ShowPhotoFuseDialogAsync(RootGrid.XamlRoot, _vm, items);
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"Photo Fuse error: {ex.Message}";
+        }
+    }
+
+    private async void OnPrintStudioClicked(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var items = await GetSelectedOrActiveMediaItemsAsync();
+            await Phase4Dialogs.ShowPrintStudioDialogAsync(this, RootGrid.XamlRoot, _vm, items);
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"Print Studio error: {ex.Message}";
+        }
+    }
+
+    private async void OnShareSelectedClicked(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var items = await GetSelectedOrActiveMediaItemsAsync();
+            if (items.Count == 0)
+            {
+                _vm.StatusText = "Select one or more photos or videos to share.";
+                return;
+            }
+            WindowsShareHelper.ShareFiles(this, items.Select(i => i.FilePath).ToArray());
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"Share error: {ex.Message}";
+        }
+    }
+
+    private async Task<IReadOnlyList<MediaItem>> GetSelectedOrActiveMediaItemsAsync()
+    {
+        var items = await _vm.GetSelectedMediaItemsAsync();
+        if (items.Count == 0 && _vm.SelectedMedia is not null)
+        {
+            items = new[] { _vm.SelectedMedia };
+        }
+        return items;
+    }
+
+    private async void OnViewerFacesToggled(object sender, RoutedEventArgs e)
+    {
+        var show = ViewerFacesToggle.IsChecked == true;
+        ViewerAddFaceBtn.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show)
+        {
+            ViewerFaceOverlayCanvas.Visibility = Visibility.Collapsed;
+            ViewerFaceOverlayCanvas.Children.Clear();
+            return;
+        }
+
+        if (_vm.SelectedMedia is { MediaType: not MediaType.Video } item)
+        {
+            await RefreshViewerFacesAsync(item, autoDetectIfEmpty: true);
+        }
+    }
+
+    private async Task RefreshViewerFacesAsync(MediaItem item, bool autoDetectIfEmpty)
+    {
+        var faces = await _vm.GetFaceRegionsAsync(item.MediaId);
+        if (faces.Count == 0 && autoDetectIfEmpty && _vm.PeopleService.IsFaceAiReady)
+        {
+            _vm.StatusText = $"Detecting faces in {item.FileName}...";
+            faces = await _vm.ScanSinglePhotoFacesAsync(item);
+        }
+
+        _viewerFaces = faces;
+        ViewerFaceOverlayCanvas.Visibility = ViewerFacesToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        RenderViewerFaceBoxes();
+    }
+
+    private void OnViewerPhotoImageSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (ViewerFacesToggle.IsChecked == true)
+        {
+            RenderViewerFaceBoxes();
+        }
+    }
+
+    private void RenderViewerFaceBoxes()
+    {
+        ViewerFaceOverlayCanvas.Children.Clear();
+        if (ViewerFacesToggle.IsChecked != true || _viewerFaces.Count == 0) return;
+
+        var imgW = ViewerPhotoImage.ActualWidth;
+        var imgH = ViewerPhotoImage.ActualHeight;
+        if (imgW <= 4 || imgH <= 4) return;
+
+        Windows.Foundation.Point origin;
+        try
+        {
+            origin = ViewerPhotoImage.TransformToVisual(ViewerFaceOverlayCanvas).TransformPoint(new Windows.Foundation.Point(0, 0));
+        }
+        catch
+        {
+            return;
+        }
+
+        foreach (var face in _viewerFaces)
+        {
+            var left = origin.X + face.RectX * imgW;
+            var top = origin.Y + face.RectY * imgH;
+            var width = Math.Max(26, face.RectW * imgW);
+            var height = Math.Max(26, face.RectH * imgH);
+
+            var borderBrush = face.IsConfirmed
+                ? new SolidColorBrush(Microsoft.UI.Colors.LimeGreen)
+                : new SolidColorBrush(Microsoft.UI.Colors.DeepSkyBlue);
+
+            var faceBox = new Border
+            {
+                Width = width,
+                Height = height,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(2),
+                CornerRadius = new CornerRadius(4),
+                Background = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(20, 255, 255, 255))
+            };
+            Canvas.SetLeft(faceBox, left);
+            Canvas.SetTop(faceBox, top);
+            ViewerFaceOverlayCanvas.Children.Add(faceBox);
+
+            var labelBtn = new Button
+            {
+                Content = face.DisplayLabel,
+                FontSize = 11,
+                Padding = new Thickness(8, 3, 8, 3),
+                Background = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(215, 20, 22, 26)),
+                Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4)
+            };
+            var capturedFace = face;
+            labelBtn.Click += async (_, _) => await ShowTagFaceFlyoutAsync(labelBtn, capturedFace);
+            Canvas.SetLeft(labelBtn, left);
+            Canvas.SetTop(labelBtn, top + height + 3);
+            ViewerFaceOverlayCanvas.Children.Add(labelBtn);
+        }
+    }
+
+    private async Task ShowTagFaceFlyoutAsync(FrameworkElement anchor, FaceRegionItem face)
+    {
+        var existingPeople = await _vm.GetPeopleSummariesAsync();
+        var flyout = new Flyout();
+        var panel = new StackPanel { Spacing = 8, Width = 220 };
+        var box = new AutoSuggestBox
+        {
+            PlaceholderText = "Type person's name...",
+            Text = face.PersonName ?? string.Empty
+        };
+        box.TextChanged += (s, args) =>
+        {
+            if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
+            {
+                var q = s.Text.Trim();
+                s.ItemsSource = existingPeople
+                    .Select(p => p.DisplayName)
+                    .Where(n => string.IsNullOrEmpty(q) || n.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    .Take(8)
+                    .ToList();
+            }
+        };
+
+        var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var saveBtn = new Button
+        {
+            Content = "Confirm",
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+            FontSize = 12
+        };
+        saveBtn.Click += async (_, _) =>
+        {
+            var name = box.Text.Trim();
+            if (string.IsNullOrWhiteSpace(name)) return;
+            flyout.Hide();
+            await _vm.AssignFacesToPersonAsync(new[] { face.FaceId }, name);
+            if (_vm.SelectedMedia is not null)
+            {
+                await RefreshViewerFacesAsync(_vm.SelectedMedia, autoDetectIfEmpty: false);
+            }
+        };
+
+        var removeBtn = new Button { Content = "Delete Box", FontSize = 12 };
+        removeBtn.Click += async (_, _) =>
+        {
+            flyout.Hide();
+            await _vm.RemoveFaceRegionAsync(face.FaceId, deleteRegion: true);
+            if (_vm.SelectedMedia is not null)
+            {
+                await RefreshViewerFacesAsync(_vm.SelectedMedia, autoDetectIfEmpty: false);
+            }
+        };
+
+        btnRow.Children.Add(saveBtn);
+        btnRow.Children.Add(removeBtn);
+        panel.Children.Add(new TextBlock { Text = "Tag Person", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 13 });
+        panel.Children.Add(box);
+        panel.Children.Add(btnRow);
+        flyout.Content = panel;
+        flyout.ShowAt(anchor);
+    }
+
+    private async void OnViewerAddManualFaceClicked(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedMedia is not { MediaType: not MediaType.Video } item) return;
+
+        var nameBox = new TextBox { PlaceholderText = "Person's name (e.g. Alice)" };
+        var dlg = new ContentDialog
+        {
+            Title = "Add Person Tag",
+            Content = nameBox,
+            PrimaryButtonText = "Add Face Tag",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootGrid.XamlRoot
+        };
+        if (await dlg.ShowAsync() != ContentDialogResult.Primary) return;
+        var name = nameBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(name)) return;
+
+        // Place centered face region (user can also see/tag immediately, synced to MP:RegionInfo & MWG-RS)
+        await _vm.AddManualFaceAsync(item.MediaId, 0.38f, 0.22f, 0.24f, 0.28f, name);
+        await RefreshViewerFacesAsync(item, autoDetectIfEmpty: false);
+    }
+
     private void OnRateButtonClicked(object sender, RoutedEventArgs e)
     {
         if (sender is Button btn && btn.Tag is string s && byte.TryParse(s, out var rating))
@@ -2615,7 +2989,9 @@ public sealed partial class MainWindow : Window
 
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (SlideshowHost.Visibility == Visibility.Visible || PhotoEditorHost.Visibility == Visibility.Visible) return;
+        if (SlideshowHost.Visibility == Visibility.Visible ||
+            PhotoEditorHost.Visibility == Visibility.Visible ||
+            PeopleHubHost.Visibility == Visibility.Visible) return;
 
         // Delete / Backspace -> confirm and move selected item(s) to Recycle Bin (both Gallery AND Single Media View!)
         if ((e.Key == VirtualKey.Delete || e.Key == VirtualKey.Back) &&
@@ -2640,14 +3016,17 @@ public sealed partial class MainWindow : Window
         switch (e.Key)
         {
             case VirtualKey.Left:
+                GalleryScrollViewer.Focus(FocusState.Programmatic);
                 _ = _vm.MoveSelectionByOffsetAsync(-1, shift);
                 e.Handled = true;
                 break;
             case VirtualKey.Right:
+                GalleryScrollViewer.Focus(FocusState.Programmatic);
                 _ = _vm.MoveSelectionByOffsetAsync(1, shift);
                 e.Handled = true;
                 break;
             case VirtualKey.Up:
+                GalleryScrollViewer.Focus(FocusState.Programmatic);
                 if (_vm.IsGroupedMode)
                     _ = _vm.MoveSelectionVerticallyInGroupsAsync(-1, GetGalleryColumnCount(), shift);
                 else
@@ -2655,6 +3034,7 @@ public sealed partial class MainWindow : Window
                 e.Handled = true;
                 break;
             case VirtualKey.Down:
+                GalleryScrollViewer.Focus(FocusState.Programmatic);
                 if (_vm.IsGroupedMode)
                     _ = _vm.MoveSelectionVerticallyInGroupsAsync(1, GetGalleryColumnCount(), shift);
                 else
@@ -2662,10 +3042,12 @@ public sealed partial class MainWindow : Window
                 e.Handled = true;
                 break;
             case VirtualKey.Home:
+                GalleryScrollViewer.Focus(FocusState.Programmatic);
                 _ = _vm.SelectIndexAsync(0, shift);
                 e.Handled = true;
                 break;
             case VirtualKey.End:
+                GalleryScrollViewer.Focus(FocusState.Programmatic);
                 _ = _vm.SelectIndexAsync(_vm.Slots.Count - 1, shift);
                 e.Handled = true;
                 break;
@@ -2674,7 +3056,9 @@ public sealed partial class MainWindow : Window
 
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (SlideshowHost.Visibility == Visibility.Visible || PhotoEditorHost.Visibility == Visibility.Visible) return;
+        if (SlideshowHost.Visibility == Visibility.Visible ||
+            PhotoEditorHost.Visibility == Visibility.Visible ||
+            PeopleHubHost.Visibility == Visibility.Visible) return;
         var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
         if (focused is TextBox or AutoSuggestBox) return;
 
@@ -2690,6 +3074,12 @@ public sealed partial class MainWindow : Window
         if (ctrl && e.Key == VirtualKey.A && !_vm.IsViewerMode)
         {
             _ = _vm.SelectAllVisibleAsync();
+            e.Handled = true;
+            return;
+        }
+        if (ctrl && e.Key == VirtualKey.P)
+        {
+            OnPrintStudioClicked(this, new RoutedEventArgs());
             e.Handled = true;
             return;
         }

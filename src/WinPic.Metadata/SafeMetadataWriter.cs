@@ -26,7 +26,8 @@ public sealed class SafeMetadataWriter : IMetadataWriter
         MediaItem item,
         MetadataWritePolicy policy,
         bool preserveFileModifiedTime,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<FaceRegionItem>? faceRegions = null)
     {
         if (policy == MetadataWritePolicy.CatalogOnly)
         {
@@ -48,7 +49,7 @@ public sealed class SafeMetadataWriter : IMetadataWriter
         {
             try
             {
-                XmpSidecarCodec.WriteSidecarAtomic(item);
+                XmpSidecarCodec.WriteSidecarAtomic(item, faceRegions);
                 return (true, null, "Written to .xmp sidecar");
             }
             catch (Exception ex)
@@ -64,7 +65,7 @@ public sealed class SafeMetadataWriter : IMetadataWriter
             // Read-only file: preserve safety by writing sidecar instead
             try
             {
-                XmpSidecarCodec.WriteSidecarAtomic(item);
+                XmpSidecarCodec.WriteSidecarAtomic(item, faceRegions);
                 return (true, null, "Read-only media; written to .xmp sidecar");
             }
             catch (Exception ex)
@@ -130,6 +131,13 @@ public sealed class SafeMetadataWriter : IMetadataWriter
 
             File.Replace(tmpPath, item.FilePath, destinationBackupFileName: null);
             var finalModTicks = new FileInfo(item.FilePath).LastWriteTimeUtc.Ticks;
+
+            // Also mirror confirmed WPG MP:RegionInfo + Lightroom MWG-RS face regions to .xmp sidecar if present
+            if (faceRegions is { Count: > 0 } && faceRegions.Any(f => f.IsConfirmed && !string.IsNullOrWhiteSpace(f.PersonName)))
+            {
+                try { XmpSidecarCodec.WriteSidecarAtomic(item, faceRegions); } catch { }
+            }
+
             return (true, finalModTicks, "Embedded in file");
         }
         catch
@@ -138,7 +146,7 @@ public sealed class SafeMetadataWriter : IMetadataWriter
             TryDeleteQuiet(tmpPath);
             try
             {
-                XmpSidecarCodec.WriteSidecarAtomic(item);
+                XmpSidecarCodec.WriteSidecarAtomic(item, faceRegions);
                 return (true, null, "Embedded unsupported; written to .xmp sidecar");
             }
             catch (Exception fallbackEx)
